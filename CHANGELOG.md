@@ -1,0 +1,376 @@
+# Changelog
+
+Compiled from the GitHub release notes, pull requests and git history. Dates
+are those of the GitHub releases.
+
+Bugs that produced wrong results without any visible error are marked
+**Wrong results**, with the versions they affected and what to redo. Several
+of them looked plausible on screen, so files and figures made with an affected
+version are worth checking.
+
+## 5.0.3 — 2026-10-31
+
+- **Wrong results, 5.0.2 and earlier, under numeric locales that use a comma
+  decimal separator: result geometries were loaded with their fractional
+  coordinates lost.** XYZ coordinates are now parsed in Python and assigned
+  directly to the RDKit conformers instead of going through
+  `MolFromXYZBlock`, whose parsing followed the system locale. This affected
+  geometry loading from results and rigid surface scans; PDB loading is
+  unchanged. Geometries imported under such a locale with an earlier version
+  should be reloaded.
+- Cube files are validated against analytic reference fields, so a cube whose
+  coordinates or data sets do not belong together is rejected instead of
+  rendered.
+- Release tooling: a Zenodo archive draft left behind by a failed run is
+  preserved and resumed instead of being replaced.
+
+## 5.0.2 — 2026-10-23
+
+- Cube files written with Fortran-style `D` exponents (for example
+  `1.0D+00`) in the header, atom lines or data now parse; before, such a cube
+  failed to load.
+- A property cube that does not cover the complete density surface is now
+  reported as an error instead of being mapped onto the surface using a stale
+  grid left over from a previous file.
+- Further result-loading and visualization fixes from a follow-up audit of
+  the calculation results.
+
+## 5.0.1 — 2026-10-21
+
+- Calculation and property workers deliver their results through typed
+  GUI-thread slots, so a finished job's results can no longer be lost or
+  delivered to the wrong place when jobs complete in quick succession.
+
+## 5.0.0 — 2026-10-19
+
+- Migrated to PySide6 for MoleditPy 5. The supported MoleditPy range is now
+  5.0.0 through 5.x; use 4.0.4 with MoleditPy 4.
+
+## 4.0.4 — 2026-10-09
+
+- **Wrong results, 4.0.0 to 4.0.3: the broken-symmetry initial guess was
+  bypassed for TDDFT, scan and geometry-optimization jobs.** The
+  symmetry-broken density was only supplied on the plain SCF path, so a
+  singlet UHF/UKS job with Break Initial Guess Symmetry enabled could run
+  those job types on the restricted solution. Broken-symmetry initialization
+  is now applied throughout job dispatch. TDDFT, scan and optimization
+  results for such jobs from 4.0.0–4.0.3 should be recomputed.
+- **Wrong results, up to 4.0.3: thermochemistry from a previously viewed job
+  stayed attached to the next result.** Loading an energy-only result after
+  a frequency result could show the old job's Gibbs energy, ZPE and
+  conditions under the new result. All per-result data is now cleared before
+  a new result is shown.
+- Stopping a calculation is now cooperative: workers are retained until
+  their threads actually finish, dialog teardown is deferred, and the
+  process-wide output capture is serialized, so overlapping jobs can no
+  longer write into each other's logs or leave the host's output routed to a
+  finished job.
+- Malformed and oversized cube files are rejected before rendering, scan
+  coordinates and atom selections are validated against the current
+  molecule, and calculation directories are allocated atomically.
+- The TDDFT state count is persisted in project settings, imported
+  calculation geometry is marked as modified, and the generated PySCF input
+  scripts are reproducible and safely quoted.
+- Fixes from a full audit of the 4.0.3 code (AUDIT_REPORT.md), with a
+  follow-up rescan (RESCAN_REPORT.md) confirming all findings addressed.
+
+## 4.0.3 — 2026-09-24
+
+- Release tooling only: the Zenodo archiving no longer invents a value for
+  an undated "updated" date. No change to calculations.
+
+## 4.0.2 — 2026-09-24
+
+- Plugin metadata aligned with the MoleditPy plugin registry. No change to
+  calculations.
+
+## 4.0.1 — 2026-09-24
+
+- pyscf-dispersion is listed as an optional dependency, matching the D3/D4
+  dispersion options added in 4.0.0.
+- Release tooling: a Zenodo new-version draft left unpublished by an earlier
+  run is resumed instead of duplicated.
+
+## 4.0.0 — 2026-09-24
+
+- **Wrong results, 3.x: a solvated job was only solvated in scans.** The
+  solvent model was applied to the scan mean-field objects but not to the
+  job's own, so single-point, optimization and frequency jobs ran in the gas
+  phase while reporting a solvent. The solvent is now applied to the job's
+  mean-field object. Solvated non-scan results from 3.x should be recomputed.
+- **Wrong results, 3.x: the SCF that follows a geometry optimization ran at
+  the starting geometry with default settings.** It now runs at the
+  optimized geometry with the user's method, basis and options, so the
+  reported final energy belongs to the optimized structure.
+- **Wrong results, 3.x: TDDFT excitation energies were not read from the
+  TDDFT result object,** and unconverged states were indistinguishable from
+  converged ones. Energies are now read from `td.e` and unconverged states
+  are flagged.
+- New options: dispersion corrections (D3/D4, via the optional
+  pyscf-dispersion package; choosing one without the package is a clear
+  error rather than a silent omission), thermochemistry temperature and
+  pressure, an Analytic / Numerical Hessian choice for frequency jobs, and
+  frequencies computed in solvent where PySCF provides a solvent Hessian.
+- The Enable Symmetry checkbox is now honoured, the Break Initial Guess
+  Symmetry setting is saved and restored with the job, and the functional
+  list no longer offers entries PySCF cannot run (such as `wb97x-d`).
+- An Energy or Optimization job whose SCF does not converge now says so,
+  dipole moment and Mulliken charges are reported after the SCF, and the
+  number of imaginary modes is checked against the job's target (minimum or
+  transition state).
+- Each scan point gets its own configured mean-field object seeded from its
+  neighbour, relaxed dihedral scans stay on the target's branch, scan
+  profiles label their axis with what was scanned, and scan convergence
+  survives a reload and is shown on the plot.
+- Bond orders of a loaded geometry are perceived with the molecule's charge,
+  ROHF/ROKS results are recognized by the occupation format PySCF actually
+  writes, the Hartree-to-eV factor is taken from `pyscf.data.nist`, and the
+  generated `pyscf_input.py` reproduces the job as a runnable script.
+- A real-PySCF test suite (tests_real/) now runs every calculation option
+  against a live PySCF reference in CI, alongside the mocked suite and new
+  real-Qt GUI tests. Includes the correctness work originally prepared as
+  3.4.0, which was never released separately.
+
+## 3.3.3 — 2026-09-22
+
+- Releases are now archived to Zenodo automatically when a release is
+  published. Documentation and badges only; no change to calculations.
+
+## 3.3.2 — 2026-07-29
+
+- **Wrong results, all earlier versions: MO cube files lost their first
+  atom, and cubes holding several orbitals mixed them together.** The cube
+  parser skipped a line before the atom block whenever the atom count was
+  negative, consuming the first atom instead of the DSET_IDS line that
+  follows the atoms — a three-atom cube came back as two atoms and rendered
+  with an atom missing. With several data sets, the values are interleaved
+  point by point, but the parser simply took the first block of values,
+  which belongs to no single orbital. The DSET_IDS block is now parsed after
+  the atoms and the data de-interleaved, so every atom survives and each
+  orbital's values are its own. Orbital cubes rendered with an earlier
+  version should be regenerated.
+
+## 3.3.1 — 2026-07-29
+
+- **Wrong results, 1.5.0 to 3.3.0: a scan point whose final SCF failed was
+  recorded as 0.0 Ha** when no previous energy was available, drawing a
+  spike of tens of Hartree into the potential-energy profile as if it were
+  a real feature. Such a point is now dropped with a message.
+- Scan points are checked for SCF convergence before they are recorded;
+  both scans store a `converged` flag, the rigid scan's CSV has a Converged
+  column, and the relaxed scan no longer logs "OK Converged" for a point
+  whose SCF failed.
+- Saved scans reload again: the loader returned the CSV's capitalized
+  headers while the results viewer reads lower-case keys, so reloading any
+  saved scan raised an error.
+
+## 3.3.0 — 2026-07-29
+
+- **Wrong results, all earlier versions with the option: "Break Initial
+  Guess Symmetry" never broke symmetry.** The initial guess was built with
+  population-analysis routines whose return value is not a density matrix,
+  so every attempt raised, was logged as a warning, and fell back to a plain
+  SCF — after the log had already announced that symmetry breaking was being
+  applied. Singlet diradical and antiferromagnetically coupled calculations
+  silently returned the spin-restricted solution. The guess now follows
+  PySCF's standard recipe, draining the beta density from the first atom so
+  the SCF can relax into the broken-symmetry state. Note that UHF/UKS
+  singlet jobs with the option on (the default) can now find the lower
+  broken-symmetry solution instead of the restricted one; a genuinely
+  closed-shell system relaxes back to the restricted answer.
+- The trigger was also inverted: it fired only for higher multiplicities,
+  where there is no symmetry left to break, and skipped multiplicity 1,
+  which is exactly the case that needs it. It now applies to unrestricted
+  methods at multiplicity 1.
+- The thermochemistry dialog described its numbers as "standard conditions"
+  even when the job had been run at a user-chosen temperature and pressure;
+  it now reports the conditions actually used.
+- A latent error in the numerical-Hessian fallback, which scaled
+  already-Bohr coordinates by the Ångström-to-Bohr factor a second time,
+  was removed.
+
+## 3.2.1 — 2026-07-22
+
+- Two visualization-tab bugs fixed, and the supported operating systems are
+  declared (macOS, Linux, WSL — PySCF does not run on native Windows).
+- Large additions to the test suite, bringing the GUI, calculation tab,
+  utilities, scan dialog and scan results to near-full coverage.
+
+## 3.2.0 — 2026-07-09
+
+- Live results labelled ROKS/ROHF jobs with the wrong method type; the
+  label now follows the occupations PySCF reports.
+- A calculation whose saved configuration omits the job type no longer
+  fails with a TypeError.
+- Loading a result honours the stop request, starting an analysis is
+  guarded against a worker that is already running, and stale visualization
+  and scan state is cleared when the document is reset.
+- Swapping the current molecule for a scan result marks the project as
+  modified, so the change is no longer lost silently on close.
+
+## 3.1.1 — 2026-07-04
+
+- Documentation and packaging: the release package includes the README and
+  license, and mojibake in the README was repaired. No change to
+  calculations.
+
+## 3.1.0 — 2026-06-22
+
+- Internal refactoring throughout the plugin, with the calculation worker
+  rewritten in stages to remove duplicated logic; several worker bugs found
+  during the refactor were fixed. No intended change to results.
+
+## 3.0.0 — 2026-06-20
+
+- Rebuilt on MoleditPy's PluginContext API: the plugin no longer reaches
+  into main-window internals (state, IO and 3D managers) directly, and the
+  supported MoleditPy version was updated accordingly.
+- Repository gained a security policy, contributing guidelines and a code of
+  conduct, and the test suite checks statically that the plugin only uses
+  the public plugin API.
+
+## 2.3.0 — 2026-04-13
+
+- Fixed the instability when a calculation was stopped, reworked around the
+  host's StateManager so dirty-state handling follows the current MoleditPy
+  architecture.
+- The test suite grew substantially, including an end-to-end mocked
+  single-point run and coverage for the workers, spectrum and energy-diagram
+  components.
+
+## 2.2.0 — 2026-04-11
+
+- Fixed a crash when rendering molecular orbitals.
+
+## 2.1.0 — 2026-04-11
+
+- Code-wide clean-up across all modules; no change in behaviour.
+
+## 2.0.0 — 2026-04-02
+
+- Updated for MoleditPy 3.0.0.
+
+## 1.7.1 — 2026-01-19
+
+- Calculation worker fixes; no new features.
+
+## 1.7.0 — 2026-01-19
+
+- Numerical Hessian evaluation added to the calculation worker, for
+  frequency and transition-state work where an analytic Hessian is not
+  available, together with a geomeTRIC scanner path for scans.
+
+## 1.6.3 — 2026-01-18
+
+- The SN2 reaction and transition-state tutorial was updated; no
+  significant change to calculations.
+
+## 1.6.2 — 2026-01-18
+
+- Calculation-tab refinements.
+
+## 1.6.1 — 2026-01-18
+
+- Fixes and improvements across the calculation tab, scan results and
+  worker.
+
+## 1.6.0 — 2026-01-17
+
+- Transition-state calculations added.
+
+## 1.5.0 — 2026-01-17
+
+- Potential-energy scans added, with a scan dialog and a results viewer
+  that plots the profile and steps through the structures.
+- A TDDFT results table was added, and the dialog was reorganized into
+  Calculation and Visualization tabs, with the orbital energy diagram as a
+  separate component.
+
+## 1.4.5 — 2026-01-16
+
+- Dialog fixes and refinements.
+
+## 1.4.4 — 2026-01-16
+
+- Dialog fixes and refinements.
+
+## 1.4.3 — 2026-01-16
+
+- Dialog fixes and refinements.
+
+## 1.4.2 — 2026-01-16
+
+- Dialog fixes and refinements.
+
+## 1.4.1 — 2026-01-16
+
+- Broad updates across the dialog, worker, frequency viewer and orbital
+  visualization.
+
+## 1.4.0 — 2026-01-16
+
+- Open-shell support was worked over: charge and spin are detected
+  automatically from the molecule, SOMOs are identified for unrestricted
+  results, and inconsistent spin settings are validated before a job
+  starts.
+- Large expansion of the calculation worker and dialog.
+
+## 1.3.3 — 2026-01-15
+
+- Small dialog fix.
+
+## 1.3.2 — 2026-01-15
+
+- Small dialog addition.
+
+## 1.3.1 — 2026-01-15
+
+- Re-release of 1.3.0 with no code changes.
+
+## 1.3.0 — 2026-01-15
+
+- Loaded results can be analysed on demand: individual orbital cubes are
+  generated for a chosen orbital, and specific analyses can be run against
+  a loaded result folder without repeating the whole calculation.
+
+## 1.2.4 — 2026-01-10
+
+- Small dialog adjustments.
+
+## 1.2.3 — 2026-01-10
+
+- Continued rework of the main dialog and result display.
+
+## 1.2.2 — 2026-01-09
+
+- Further work on the dialog, frequency viewer and worker.
+
+## 1.2.1 — 2026-01-09
+
+- Dialog fixes.
+
+## 1.2.0 — 2026-01-09
+
+- The frequency viewer was rebuilt: the IR spectrum is plotted from the
+  calculated intensities with a scaling control, and normal-mode animation
+  can be exported as a GIF.
+
+## 1.1.0 — 2026-01-09
+
+- Result folders from earlier calculations can be loaded back for
+  visualization and analysis, instead of only viewing a job's results in
+  the session that ran it.
+
+## 1.0.0 — 2026-01-09
+
+- Initial release. Single-point energy, geometry optimization and frequency
+  jobs with RHF, UHF, RKS and UKS (DFT) methods and standard functionals
+  such as B3LYP and PBE, with control over basis set, charge and spin,
+  symmetry, SCF cycles and convergence, threads and memory.
+- Interactive orbital energy diagram, molecular-orbital and property
+  analysis, and thermochemistry (enthalpy, entropy, Gibbs energy, ZPE) from
+  frequency jobs.
+- Every calculation runs in its own output folder (`output/job_1`,
+  `job_2`, …) with the full PySCF output captured to the GUI log and to
+  `pyscf.out`, and inputs, checkpoints and cube files kept inside that
+  folder.
