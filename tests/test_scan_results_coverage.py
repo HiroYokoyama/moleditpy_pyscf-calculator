@@ -670,7 +670,7 @@ class TestSetFrame(unittest.TestCase):
         ):
             dlg.set_frame(1)
         self.assertEqual(dlg.frame_idx, 1)
-        # 5.0.5: the 1-based step number, as in the CSV / log / trajectory
+        # 5.1.0: the 1-based step number, as in the CSV / log / trajectory
         dlg.lbl_frame.setText.assert_called_with("Step: 2")
         mock_hl.assert_called_once_with(1)
         mock_uv.assert_called_once_with(1)

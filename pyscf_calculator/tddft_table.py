@@ -88,7 +88,7 @@ class TddftTable(QDialog):
         for i, row in enumerate(self.results):
             # Items
             # state, excitation_energy_ev, wavelength_nm, oscillator_strength, energy_total
-            # Files written before 5.0.5 carry no "converged" key: unknown.
+            # Files written before 5.1.0 carry no "converged" key: unknown.
             conv = row.get("converged")
             unconverged = conv is not None and not conv
             state_txt = str(row.get("state", i + 1))

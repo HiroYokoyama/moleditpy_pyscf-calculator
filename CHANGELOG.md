@@ -8,7 +8,7 @@ Bugs that produced wrong results without any visible error are marked
 of them looked plausible on screen, so files and figures made with an affected
 version are worth checking.
 
-## 5.0.5 — unreleased
+## 5.1.0 — unreleased
 
 Display fixes. The numbers the calculations produce were already right; these
 fixes stop the results window from showing them wrongly or out of date.

@@ -292,7 +292,7 @@ class TestScanParamsMissing(unittest.TestCase):
 
 class TestRigidScan(unittest.TestCase):
     def test_rdkit_mol_none_fails_the_job(self):
-        """5.0.5: no RDKit molecule is a failure: no result, no finished."""
+        """5.1.0: no RDKit molecule is a failure: no result, no finished."""
         chem_mock, _, _ = _make_rd_stub(rd_mol_none=True)
         scan_params = {
             "type": "Dist",
@@ -465,7 +465,7 @@ class TestRelaxedScan(unittest.TestCase):
         )
         w.error_signal.emit.assert_called_once()
         self.assertIn("geometric", w.error_signal.emit.call_args[0][0])
-        # 5.0.5: a failure, not an empty result followed by "finished"
+        # 5.1.0: a failure, not an empty result followed by "finished"
         w.finished_signal.emit.assert_not_called()
         w.result_signal.emit.assert_not_called()
 
@@ -581,7 +581,7 @@ class TestRelaxedScan(unittest.TestCase):
         w, _results, _out_dir = _run(
             _base_config("Relaxed Scan", scan_params), fake_mf=FakeMF()
         )
-        # 5.0.5: no point at all is an error, not an empty profile plot
+        # 5.1.0: no point at all is an error, not an empty profile plot
         w.finished_signal.emit.assert_not_called()
         w.error_signal.emit.assert_called_once()
         self.assertIn("no point", w.error_signal.emit.call_args[0][0])
