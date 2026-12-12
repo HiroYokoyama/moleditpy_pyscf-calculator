@@ -108,17 +108,17 @@ def test_hover_tooltip_survives_replots_and_shows(make_dialog, app):
 
 def test_dynamic_bonds_off_puts_base_mol_back_in_document(make_dialog):
     fr = _frames()
-    ctx = Ctx()
-    dlg = make_dialog(context=ctx)
+    fake = Ctx()
+    dlg = make_dialog(context=fake)
     dlg.chk_dynamic_bonds.setChecked(True)
     dlg.set_frame(1)
     dlg.chk_dynamic_bonds.setChecked(False)
     dlg.set_frame(0)
-    assert np.allclose(ctx.drawn[-1], _coords(fr[0]))
-    assert ctx.current_molecule is dlg.base_mol
-    assert np.allclose(ctx.current_molecule.GetConformer().GetPositions(), _coords(fr[0]))
+    assert np.allclose(fake.drawn[-1], _coords(fr[0]))
+    assert fake.current_molecule is dlg.base_mol
+    assert np.allclose(fake.current_molecule.GetConformer().GetPositions(), _coords(fr[0]))
     dlg.set_frame(2)
-    assert np.allclose(ctx.current_molecule.GetConformer().GetPositions(), _coords(fr[2]))
+    assert np.allclose(fake.current_molecule.GetConformer().GetPositions(), _coords(fr[2]))
 
 
 # 3. base molecule keeps the document's charge / radicals -----------------
