@@ -172,12 +172,14 @@ def _make_mol_eq(symbols=("H", "H"), coords=None):
 
 
 def _install_geomopt(name, mol_eq):
-    """Register a fake `pyscf.geomopt.<name>` module exposing `optimize`."""
+    """Register a fake `pyscf.geomopt.<name>` module. The worker calls
+    `kernel` (it returns the convergence flag); return that mock."""
     sys.modules.setdefault("pyscf.geomopt", types.ModuleType("pyscf.geomopt"))
     m = types.ModuleType(f"pyscf.geomopt.{name}")
     m.optimize = MagicMock(return_value=mol_eq)
+    m.kernel = MagicMock(return_value=(True, mol_eq))
     sys.modules[f"pyscf.geomopt.{name}"] = m
-    return m.optimize
+    return m.kernel
 
 
 def _base_config(job_type="Geometry Optimization", method="RHF", extra=None):

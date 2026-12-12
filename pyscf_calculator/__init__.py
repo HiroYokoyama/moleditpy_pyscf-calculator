@@ -1,7 +1,7 @@
 # First-party code: GPLv3 with the permission in GEOMETRIC_EXCEPTION.
 # Separately installed dependencies retain their own license terms.
 PLUGIN_NAME = "PySCF Calculator"
-PLUGIN_VERSION = "5.0.3"
+PLUGIN_VERSION = "5.0.4"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = "Perform PySCF quantum chemistry calculations directly in MoleditPy. Features: Single Point Energy (RHF/UHF/DFT), Geometry Optimization (GeomeTRIC/Berny), Frequency Analysis, and interactive 3D visualization of Molecular Orbitals (HOMO/LUMO) and Electrostatic Potential (ESP) mapped on Density surfaces."
 PLUGIN_DEPENDENCIES = ["pyscf", "geometric", "numpy"]
@@ -26,6 +26,14 @@ def initialize(context):
 
     # --- Persistence Logic ---
     def save_project_state():
+        # The dialog writes its controls into PLUGIN_SETTINGS only after a run
+        # or a result load; read them now so a save keeps what is on screen.
+        dlg = context.get_window("dialog")
+        if dlg is not None and hasattr(dlg, "update_internal_state"):
+            try:
+                dlg.update_internal_state()
+            except RuntimeError:  # the dialog's widgets are already gone
+                pass
         return PLUGIN_SETTINGS
 
     def load_project_state(data):
@@ -38,7 +46,16 @@ def initialize(context):
     # --- UI ---
     def handle_reset():
         # 1. Clear Global Settings (Model)
-        for key in ("associated_filename", "calc_history", "struct_source"):
+        # charge / spin / scan belong to the discarded molecule; keeping them
+        # would also stop the next dialog from auto-detecting the new one's.
+        for key in (
+            "associated_filename",
+            "calc_history",
+            "struct_source",
+            "charge",
+            "spin",
+            "scan_params",
+        ):
             PLUGIN_SETTINGS.pop(key, None)
 
         # 2. Reset Dialog UI (View)

@@ -28,12 +28,13 @@ def test_optimizer_receives_broken_symmetry_reference(run_job, monkeypatch):
     from pyscf.geomopt import geometric_solver
     seen = []
 
-    def optimize(mf, **kwargs):
+    def kernel(mf, **kwargs):
         dm = mf.make_rdm1()
         seen.append(np.linalg.norm(dm[0] - dm[1]))
-        return mf.mol
+        return True, mf.mol
 
-    monkeypatch.setattr(geometric_solver, "optimize", optimize)
+    # The worker calls kernel(), which also returns the convergence flag.
+    monkeypatch.setattr(geometric_solver, "kernel", kernel)
     result = run_job(XYZ_STRETCHED_H2, method="UHF", spin=1, job_type="Geometry Optimization", break_symmetry=True)
     assert not result.errors
     assert seen and seen[0] > .1

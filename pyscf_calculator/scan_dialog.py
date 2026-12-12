@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 from rdkit import Chem
 from rdkit.Chem import rdMolTransforms
 
-from .utils import validate_scan_params
+from .utils import atom_order_signature, validate_scan_params
 
 logger = logging.getLogger(__name__)
 
@@ -263,6 +263,8 @@ class ScanDialog(QDialog):
             }
             validate_scan_params(self.scan_params, self.context.current_molecule.GetNumAtoms())
             self.scan_params["molecule_signature"] = Chem.MolToSmiles(self.context.current_molecule)
+            # SMILES ignores atom order; this catches a renumbered molecule.
+            self.scan_params["atom_signature"] = atom_order_signature(self.context.current_molecule)
             self.scan_configured.emit(self.scan_params)
 
             # Deactivate Selection Mode

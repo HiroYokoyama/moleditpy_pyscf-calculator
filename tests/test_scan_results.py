@@ -197,6 +197,23 @@ class TestScanResults(unittest.TestCase):
             "Relative Energy (kJ/mol)"
         )
 
+    def test_relative_zero_ignores_unconverged_points(self):
+        # 5.0.4: an unconverged energy below the converged minimum must not
+        # become the zero of the relative scale.
+        self.dialog.results = [
+            {"value": 1.0, "energy": -76.0, "converged": True},
+            {"value": 1.1, "energy": -77.0, "converged": False},
+            {"value": 1.2, "energy": -76.2, "converged": True},
+        ]
+        self.assertAlmostEqual(self.dialog._reference_energy(), -76.2)
+
+    def test_relative_zero_falls_back_when_nothing_converged(self):
+        self.dialog.results = [
+            {"value": 1.0, "energy": -76.0, "converged": False},
+            {"value": 1.1, "energy": -76.4, "converged": False},
+        ]
+        self.assertAlmostEqual(self.dialog._reference_energy(), -76.4)
+
     def test_plot_data_absolute_hartree(self):
         self.dialog.unit_combo.currentText.return_value = "Hartree"
         self.dialog.chk_relative.isChecked.return_value = False

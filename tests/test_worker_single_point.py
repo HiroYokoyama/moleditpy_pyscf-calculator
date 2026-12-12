@@ -587,6 +587,53 @@ class TestFunctionalAliases(unittest.TestCase):
     def test_other_names_pass_through(self):
         self.assertEqual(_mod.resolve_xc("b3lyp"), "b3lyp")
 
+    def test_lda_includes_vwn_correlation(self):
+        # 5.0.4: libxc "lda" is Slater exchange only; the UI's LDA means SVWN.
+        self.assertEqual(_mod.resolve_xc("lda"), "lda,vwn")
+        self.assertEqual(_mod.resolve_xc("LDA"), "lda,vwn")
+
+
+class TestEcpForBasis(unittest.TestCase):
+    def test_ecp_basis_sets_bring_their_ecp(self):
+        for basis in ("def2-svp", "def2-TZVP", "ma-def2-svp", "lanl2dz"):
+            self.assertEqual(_mod.ecp_for_basis(basis), basis.lower())
+
+    def test_all_electron_basis_sets_have_none(self):
+        for basis in ("sto-3g", "6-31g*", "cc-pvdz", "", None):
+            self.assertIsNone(_mod.ecp_for_basis(basis))
+
+
+class TestApplySymmetryNumber(unittest.TestCase):
+    def _t_data(self):
+        return {
+            "sym_number": (1, ""),
+            "S_rot": (1.0e-5, "Eh/K"),
+            "S_tot": (5.0e-5, "Eh/K"),
+            "G_rot": (-0.01, "Eh"),
+            "G_tot": (-76.0, "Eh"),
+        }
+
+    def _nist(self):
+        nist = types.SimpleNamespace(BOLTZMANN=1.380649e-23, HARTREE2J=4.3597447222071e-18)
+        data = types.ModuleType("pyscf.data")
+        data.nist = nist
+        return patch.dict(sys.modules, {"pyscf.data": data, "pyscf.data.nist": nist})
+
+    def test_sigma_two_lowers_entropy_by_r_ln2(self):
+        with self._nist():
+            out = _mod.apply_symmetry_number(self._t_data(), 2, 298.15)
+        r_eh = 1.380649e-23 / 4.3597447222071e-18
+        d_s = -r_eh * np.log(2.0)
+        self.assertAlmostEqual(out["S_rot"][0], 1.0e-5 + d_s, places=12)
+        self.assertAlmostEqual(out["S_tot"][0], 5.0e-5 + d_s, places=12)
+        self.assertAlmostEqual(out["G_rot"][0], -0.01 - 298.15 * d_s, places=10)
+        self.assertAlmostEqual(out["G_tot"][0], -76.0 - 298.15 * d_s, places=10)
+        self.assertEqual(out["sym_number"][0], 2.0)
+
+    def test_same_sigma_is_unchanged(self):
+        t = self._t_data()
+        self.assertIs(_mod.apply_symmetry_number(t, 1, 298.15), t)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -167,9 +167,11 @@ class TestBondOrderCharge(unittest.TestCase):
         context = MagicMock()
         context.current_molecule = old_mol
         det = MagicMock()
+        # The keep-the-old-bonds path needs real RDKit; this tests the
+        # bond-perception fallback.
         with patch.object(utils, "Chem") as chem, patch.object(
             utils, "mol_from_xyz_block", return_value=new_mol
-        ):
+        ), patch.object(utils, "_with_new_coordinates", return_value=None):
             chem.GetFormalCharge.return_value = old_charge
             with patch.dict(
                 sys.modules,
@@ -184,6 +186,49 @@ class TestBondOrderCharge(unittest.TestCase):
 
     def test_mismatched_atom_count_falls_back_to_neutral(self):
         self.assertEqual(self._update(-1, old_natoms=5).kwargs["charge"], 0)
+
+
+
+class TestScanSignature(unittest.TestCase):
+    """5.0.4: a scan's atom indices must be checked against the atom order,
+    not only the (order-independent) canonical SMILES."""
+
+    def _mol(self, nums, bonds):
+        mol = MagicMock()
+        atoms = []
+        for n in nums:
+            a = MagicMock()
+            a.GetAtomicNum.return_value = n
+            atoms.append(a)
+        mol.GetAtoms.return_value = atoms
+        bl = []
+        for i, j in bonds:
+            b = MagicMock()
+            b.GetBeginAtomIdx.return_value = i
+            b.GetEndAtomIdx.return_value = j
+            bl.append(b)
+        mol.GetBonds.return_value = bl
+        return mol
+
+    def test_signature_changes_with_atom_order(self):
+        a = self._mol([8, 1, 1], [(0, 1), (0, 2)])
+        b = self._mol([1, 8, 1], [(1, 0), (1, 2)])
+        self.assertNotEqual(utils.atom_order_signature(a), utils.atom_order_signature(b))
+
+    def test_matches_checks_atom_order(self):
+        a = self._mol([8, 1, 1], [(0, 1), (0, 2)])
+        b = self._mol([1, 8, 1], [(1, 0), (1, 2)])
+        params = {"atom_signature": utils.atom_order_signature(a)}
+        with patch.object(utils.Chem, "MolToSmiles", return_value="O"):
+            params["molecule_signature"] = "O"
+            self.assertTrue(utils.scan_signature_matches(params, a))
+            self.assertFalse(utils.scan_signature_matches(params, b))
+
+    def test_old_settings_without_atom_signature_use_smiles(self):
+        a = self._mol([8, 1, 1], [(0, 1), (0, 2)])
+        with patch.object(utils.Chem, "MolToSmiles", return_value="O"):
+            self.assertTrue(utils.scan_signature_matches({"molecule_signature": "O"}, a))
+            self.assertFalse(utils.scan_signature_matches({"molecule_signature": "C"}, a))
 
 
 if __name__ == "__main__":

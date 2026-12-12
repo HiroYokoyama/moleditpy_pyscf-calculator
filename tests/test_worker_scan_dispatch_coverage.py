@@ -397,12 +397,14 @@ class TestRigidScan(unittest.TestCase):
             "end": 0.9,
             "steps": 2,
         }
-        w, results, _out_dir = _run(
+        w, _results, _out_dir = _run(
             _base_config("Rigid Scan", scan_params), chem_mock=chem_mock, rdmt_mock=rdmt
         )
-        w.finished_signal.emit.assert_called_once()
-        # Both steps failed geometry set -> continue -> empty scan_results
-        self.assertEqual(results["scan_results"], [])
+        # Both steps failed geometry set: an empty scan is an error, not a
+        # silently empty profile.
+        w.finished_signal.emit.assert_not_called()
+        w.error_signal.emit.assert_called_once()
+        self.assertIn("No scan point", w.error_signal.emit.call_args[0][0])
         all_logs = " ".join(str(c) for c in w.log_signal.emit.call_args_list)
         self.assertIn("Geometry set failed", all_logs)
 
@@ -432,8 +434,10 @@ def _install_geometric(mol_eq):
     sys.modules.setdefault("pyscf.geomopt", types.ModuleType("pyscf.geomopt"))
     m = types.ModuleType("pyscf.geomopt.geometric_solver")
     m.optimize = MagicMock(return_value=mol_eq)
+    # The worker calls kernel(), which also returns the convergence flag.
+    m.kernel = MagicMock(return_value=(True, mol_eq))
     sys.modules["pyscf.geomopt.geometric_solver"] = m
-    return m.optimize
+    return m.kernel
 
 
 def _make_mol_eq(coords=None, symbols=("H", "H")):

@@ -39,6 +39,13 @@ logger = logging.getLogger(__name__)
 # Serialize every worker's capture, including across multiple dialogs.
 _OUTPUT_LOCK = threading.Lock()
 
+# PySCF's OpenMP thread count is process-wide: remember the original so
+# "0 = Auto" can undo an earlier job's explicit setting.
+try:
+    _DEFAULT_THREADS = int(pyscf.lib.num_threads()) if pyscf is not None else 0
+except Exception:  # noqa: BLE001 -- informational default only
+    _DEFAULT_THREADS = 0
+
 _HC_EV_NM = 1239.84193  # hc in eV·nm, for excitation wavelength conversion
 # PySCF's own factor, so tables agree with its logs; CODATA 2018 fallback.
 try:
@@ -52,7 +59,24 @@ except (ImportError, TypeError, ValueError):
 # UI functional names PySCF/libxc does not know by that name.
 _XC_ALIASES = {
     "m11": "hyb_mgga_x_m11,mgga_c_m11",
+    # PySCF reads a bare "lda" as Slater exchange alone, with no
+    # correlation; the LDA functional people mean is Slater + VWN (= svwn).
+    "lda": "lda,vwn",
 }
+
+# Basis families whose heavy-element functions are defined together with an
+# effective core potential. PySCF only adds the ECP when ecp= is passed;
+# without it every core electron is put into a valence-only basis.
+_ECP_BASIS_PREFIXES = ("def2-", "ma-def2-", "lanl2")
+
+# Coordinate tolerance (Bohr) used to recognise the point group for the
+# rotational symmetry number. PySCF's own 1e-5 never matches a geometry
+# from the editor or an optimizer, which leaves sigma at 1.
+_THERMO_SYMM_TOL = 1e-2
+
+# Largest Cartesian gradient component (Eh/Bohr) still taken as a
+# stationary point; geomeTRIC's default gmax convergence threshold.
+_STATIONARY_GMAX = 4.5e-4
 
 
 # Imaginary modes smaller than this (cm^-1) are treated as numerical noise.
@@ -126,6 +150,58 @@ def _json_safe(obj):
 def resolve_xc(functional: str) -> str:
     """The xc string PySCF needs for a functional name shown in the UI."""
     return _XC_ALIASES.get(str(functional).strip().lower(), functional)
+
+
+def ecp_for_basis(basis):
+    """The ECP that belongs to a basis set (def2, ma-def2, LANL2), or None.
+
+    PySCF applies it only to elements that have one, so light atoms stay
+    all-electron.
+    """
+    name = str(basis or "").strip().lower()
+    return name if name.startswith(_ECP_BASIS_PREFIXES) else None
+
+
+def rotational_symmetry_number(mol, tol=_THERMO_SYMM_TOL):
+    """Rotational symmetry number with a tolerance that real geometries meet.
+
+    pyscf.hessian.thermo detects the point group at symm.geom.TOLERANCE
+    (1e-5 Bohr), which an editor or optimized structure never satisfies.
+    """
+    from pyscf.hessian import thermo
+    from pyscf.symm import geom as symm_geom
+
+    old = symm_geom.TOLERANCE
+    try:
+        symm_geom.TOLERANCE = tol
+        return thermo.rotational_symmetry_number(mol)
+    finally:
+        symm_geom.TOLERANCE = old
+
+
+def apply_symmetry_number(t_data, sigma, temperature):
+    """Recompute the rotational entropy terms of a thermo() result for sigma.
+
+    q_rot is proportional to 1/sigma, so S_rot shifts by R ln(sigma_old/sigma)
+    and G_rot, S_tot, G_tot follow.
+    """
+    old = float(t_data["sym_number"][0])
+    sigma = float(sigma)
+    if sigma <= 0 or old <= 0 or sigma == old:
+        return t_data
+    from pyscf.data import nist
+
+    r_eh = nist.BOLTZMANN / nist.HARTREE2J
+    d_s = r_eh * math.log(old / sigma)
+    out = dict(t_data)
+    for key in ("S_rot", "S_tot"):
+        val, unit = out[key]
+        out[key] = (val + d_s, unit)
+    for key in ("G_rot", "G_tot"):
+        val, unit = out[key]
+        out[key] = (val - temperature * d_s, unit)
+    out["sym_number"] = (sigma, out["sym_number"][1])
+    return out
 
 
 def _flush_c_stdio():
@@ -443,7 +519,48 @@ class PySCFWorker(QThread):
         )
         return finite_diff.Hessian(mf.nuc_grad_method())
 
-    def _report_imaginary_modes(self, freqs, job_type):
+    def _check_stationary(self, mf):
+        """False (with a warning) when the gradient shows the geometry is not
+        a stationary point; True when it is or the gradient is unavailable."""
+        try:
+            grad = np.asarray(mf.nuc_grad_method().kernel(), dtype=float)
+            gmax = float(np.abs(grad).max())
+        except InterruptedError:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- an extra check, never fatal
+            logger.info("gradient check skipped: %s", exc)
+            return True
+        self._check_stop()
+        if gmax > _STATIONARY_GMAX:
+            self._log(
+                f"WARNING: largest gradient component is {gmax:.2e} Eh/Bohr "
+                f"(threshold {_STATIONARY_GMAX:.1e}): this geometry is not a "
+                "stationary point. Frequencies, ZPE and thermochemistry are not "
+                "meaningful here; optimise the structure first.\n"
+            )
+            return False
+        self._log(f"Gradient check: max |g| = {gmax:.2e} Eh/Bohr (stationary).\n")
+        return True
+
+    def _fix_symmetry_number(self, t_data, mol, temperature):
+        """Thermochemistry with the rotational symmetry number of the
+        geometry's real point group (PySCF's strict tolerance gives 1)."""
+        try:
+            sigma = rotational_symmetry_number(mol)
+            used = float(t_data["sym_number"][0])
+        except Exception as exc:  # noqa: BLE001 -- keep PySCF's own value
+            logger.info("symmetry number not re-detected: %s", exc)
+            return t_data
+        if float(sigma) != used:
+            self._log(
+                f"Rotational symmetry number: {sigma:g} (PySCF's strict "
+                f"tolerance gave {used:g}); entropy and free energy corrected.\n"
+            )
+            return apply_symmetry_number(t_data, sigma, temperature)
+        self._log(f"Rotational symmetry number: {sigma:g}\n")
+        return t_data
+
+    def _report_imaginary_modes(self, freqs, job_type, stationary=True):
         """Count imaginary modes and say whether that fits the stationary
         point the job was after: a minimum has none, a TS exactly one."""
         imag = [f for f in freqs if f < -_IMAG_NOISE_CM]
@@ -452,7 +569,13 @@ class PySCFWorker(QThread):
         expected = 1 if want_ts else 0
         kind = "transition state" if want_ts else "minimum"
         listing = ", ".join(f"{f:.1f}i" for f in (-x for x in imag))
-        if len(imag) == expected:
+        if not stationary:
+            self._log(
+                f"Imaginary modes: {len(imag)}"
+                + (f" ({listing} cm^-1)" if listing else "")
+                + f" -- not a test of a {kind}: the geometry is not stationary.\n"
+            )
+        elif len(imag) == expected:
             msg = f"Imaginary modes: {len(imag)} -- consistent with a {kind}"
             if listing:
                 msg += f" ({listing} cm^-1)"
@@ -478,11 +601,19 @@ class PySCFWorker(QThread):
         try:
             if mf.mo_coeff is None:
                 return {}
-            dip = np.asarray(mf.dip_moment(unit="Debye", verbose=0), dtype=float)
-            _, charges = mf.mulliken_pop(verbose=0)
             mol = mf.mol
+            # An ion's dipole depends on the origin; PySCF's default (0,0,0)
+            # made it depend on where the molecule sat in the editor. Use
+            # the centre of mass (no effect for a neutral molecule).
+            masses = np.asarray(mol.atom_mass_list(isotope_avg=True), dtype=float)
+            origin = masses @ mol.atom_coords() / masses.sum()
+            dip = np.asarray(
+                mf.dip_moment(unit="Debye", origin=origin, verbose=0), dtype=float
+            )
+            _, charges = mf.mulliken_pop(verbose=0)
             return {
                 "dipole_debye": dip.tolist(),
+                "dipole_origin": "center of mass",
                 "dipole_total_debye": float(np.linalg.norm(dip)),
                 "mulliken_charges": np.asarray(charges, dtype=float).tolist(),
                 "atom_symbols": [mol.atom_symbol(i) for i in range(mol.natm)],
@@ -579,8 +710,13 @@ class PySCFWorker(QThread):
             mf.disp = disp
         return mf
 
-    def _check_dispersion_setup(self, method_name, functional):
-        """An error message when the dispersion choice cannot run, else None."""
+    def _check_dispersion_setup(self, method_name, functional, mol=None):
+        """An error message when the dispersion choice cannot run, else None.
+
+        With mol, the correction is evaluated once on a throw-away mf: many
+        functional / damping pairs (M06 with D3(BJ), M11, LDA, r2SCAN with
+        D3(zero), ...) have no parameters and otherwise fail mid-job.
+        """
         if not self._dispersion():
             return None
         if "KS" in method_name and str(functional).lower().endswith("-v"):
@@ -595,6 +731,19 @@ class PySCFWorker(QThread):
                 "Dispersion corrections need the pyscf-dispersion package "
                 "(pip install pyscf-dispersion)."
             )
+        if mol is not None:
+            try:
+                get_disp = getattr(
+                    self._build_mf(mol, method_name, functional), "get_dispersion", None
+                )
+                if get_disp is not None:  # older PySCF: no pre-check
+                    get_disp()
+            except (RuntimeError, NotImplementedError, KeyError, ValueError) as exc:
+                name = functional if "KS" in method_name else "HF"
+                return (
+                    f"No {self.config.get('dispersion')} parameters for {name} "
+                    f"({exc}). Choose another dispersion correction or None."
+                )
         return None
 
     # ------------------------------------------------------------------
@@ -634,6 +783,8 @@ class PySCFWorker(QThread):
         n_threads = self.config.get("threads", 0)
         if n_threads > 0:
             pyscf.lib.num_threads(n_threads)
+        elif _DEFAULT_THREADS > 0:
+            pyscf.lib.num_threads(_DEFAULT_THREADS)
 
         built = self._build_molecule(stream)
         if built is None:
@@ -651,7 +802,7 @@ class PySCFWorker(QThread):
         # open-shell-switched) method as the rest of the job.
         self._method_name = method_name
 
-        disp_error = self._check_dispersion_setup(method_name, functional)
+        disp_error = self._check_dispersion_setup(method_name, functional, mol)
         if disp_error:
             self.error_signal.emit(disp_error)
             return
@@ -719,10 +870,13 @@ class PySCFWorker(QThread):
             clean_atom_str = "\n".join(lines[2:])
         else:
             clean_atom_str = self.xyz_str.strip()
+        basis = self.config.get("basis", "sto-3g")
+        ecp = ecp_for_basis(basis)
+        symmetry = self._use_point_group_symmetry()
         try:
             mol = gto.M(
                 atom=clean_atom_str,
-                basis=self.config.get("basis", "sto-3g"),
+                basis=basis,
                 charge=self.config.get("charge", 0),
                 spin=self._parse_spin_2s(),
                 verbose=4,
@@ -730,7 +884,8 @@ class PySCFWorker(QThread):
                 max_memory=self.config.get("memory", 4000),
                 # Point-group symmetry. PySCF keeps the input frame, so
                 # cubes and modes still line up with the editor geometry.
-                symmetry=bool(self.config.get("symmetry", False)),
+                symmetry=symmetry,
+                **({"ecp": ecp} if ecp else {}),
             )
             mol.stdout = stream
             mol.verbose = 4
@@ -741,9 +896,39 @@ class PySCFWorker(QThread):
                 f"Molecule Build Failed: {e_mol}\nCheck Charge and Multiplicity settings."
             )
             return None
+        if ecp:
+            with_ecp = sorted(mol._ecp) if getattr(mol, "_ecp", None) else []
+            self._log(
+                f"Effective core potential: {ecp} "
+                f"({', '.join(with_ecp) if with_ecp else 'no element here needs one'})\n"
+            )
         if mol.symmetry:
             self._log(f"Point-group symmetry: {mol.topgroup} (using {mol.groupname})\n")
         return mol, clean_atom_str
+
+    def _wants_broken_symmetry(self, method_name):
+        """Break-symmetry guess applies: closed-shell-count UHF/UKS, asked for."""
+        return (
+            bool(self.config.get("break_symmetry", True))
+            and method_name in ("UHF", "UKS")
+            and self._parse_spin_2s() == 0
+        )
+
+    def _use_point_group_symmetry(self):
+        """Point-group symmetry, unless it would undo a broken-symmetry guess.
+
+        A symmetry-adapted UHF/UKS cannot hold the spatially asymmetric guess
+        and falls straight back onto the restricted solution.
+        """
+        if not self.config.get("symmetry", False):
+            return False
+        if self._wants_broken_symmetry(self.config.get("method", "RHF")):
+            self._log(
+                "Point-group symmetry turned off: it would undo the "
+                "broken-symmetry initial guess.\n"
+            )
+            return False
+        return True
 
     def _resolve_method(self):
         """The configured method, switched to UHF/UKS for an open shell."""
@@ -805,11 +990,16 @@ class PySCFWorker(QThread):
             *([f"lib.num_threads({int(n_threads)})"] if n_threads > 0 else []),
             f"mol = gto.M(atom={clean_atom_str!r}, ",
             f"    basis={cfg.get('basis', 'sto-3g')!r}, ",
+            *(
+                [f"    ecp={ecp_for_basis(cfg.get('basis', 'sto-3g'))!r}, "]
+                if ecp_for_basis(cfg.get("basis", "sto-3g"))
+                else []
+            ),
             f"    charge={cfg.get('charge', 0)}, ",
             f"    spin={spin_2s}, ",
             f"    max_memory={cfg.get('memory', 4000)}, ",
         ]
-        if cfg.get("symmetry", False):
+        if getattr(mol, "symmetry", False):
             body.append("    symmetry=True, ")
         body.append("    verbose=4)")
         if "KS" in method_name:
@@ -832,11 +1022,7 @@ class PySCFWorker(QThread):
             logger.warning("conv_tol %r is not a number", cfg.get("conv_tol"))
         if solvent != "None (Vacuum)":
             body += ["mf = mf.ddCOSMO()", f"mf.with_solvent.eps = {eps_value}"]
-        if (
-            cfg.get("break_symmetry", True)
-            and method_name in ("UHF", "UKS")
-            and spin_2s == 0
-        ):
+        if self._wants_broken_symmetry(method_name):
             body += [
                 "import numpy as np",
                 "dm0 = np.array(mf.get_init_guess(key='minao'), copy=True)",
@@ -903,10 +1089,12 @@ class PySCFWorker(QThread):
         self._log(f"Starting {kind} using {method_name}...\n")
 
         try:
-            from pyscf.geomopt.geometric_solver import optimize
+            # kernel(), not optimize(): optimize() drops the convergence flag
+            # and returns the last geometry when maxsteps runs out.
+            from pyscf.geomopt.geometric_solver import kernel as optimize
 
             self._check_stop()
-            mol_eq = optimize(
+            opt_conv, mol_eq = optimize(
                 mf, callback=self._check_stop, **({"transition": True} if is_ts else {})
             )
             header = (
@@ -924,9 +1112,9 @@ class PySCFWorker(QThread):
                 "\nWARNING: geometric-lib not found. Trying internal optimizer (Berny)...\n"
             )
             try:
-                from pyscf.geomopt.berny_solver import optimize as optimize_berny
+                from pyscf.geomopt.berny_solver import kernel as optimize_berny
 
-                mol_eq = optimize_berny(mf, callback=self._check_stop)
+                opt_conv, mol_eq = optimize_berny(mf, callback=self._check_stop)
                 header = "Generated by PySCF Optimization (Berny)"
             except ImportError:
                 self.error_signal.emit(
@@ -935,6 +1123,15 @@ class PySCFWorker(QThread):
                 return None
 
         self._check_stop()
+        opt_conv = bool(opt_conv)
+        results["opt_converged"] = opt_conv
+        if not opt_conv:
+            header += " (NOT CONVERGED)"
+            self._log(
+                f"\nWARNING: {kind} did NOT converge (step limit reached). "
+                "The final geometry is not a stationary point; energies, "
+                "frequencies and thermochemistry at it are not reliable.\n"
+            )
         coords = mol_eq.atom_coords(unit="Ang")
         xyz_lines = [f"{mol_eq.natm}", header]
         for i, c in enumerate(coords):
@@ -953,12 +1150,7 @@ class PySCFWorker(QThread):
         self._log(f"Running partial energy calculation using {method_name}...\n")
         # Only a spin-restricted guess needs breaking. With 2S > 0 the alpha
         # and beta occupations already differ.
-        if (
-            dm0 is None
-            and self.config.get("break_symmetry", True)
-            and method_name in ("UHF", "UKS")
-            and self._parse_spin_2s() == 0
-        ):
+        if dm0 is None and self._wants_broken_symmetry(method_name):
             try:
                 dm0 = self._broken_symmetry_guess(mf, mol)
             except Exception as e:  # noqa: BLE001 -- fall back to the standard guess
@@ -985,6 +1177,39 @@ class PySCFWorker(QThread):
                 f"WARNING: SCF did not converge within {mf.max_cycle} cycles; "
                 "the energy and orbitals are not reliable.\n"
             )
+
+    def _scan_point_scf(self, mf, mol, method_name, dm_prev):
+        """SCF of one scan point, seeded from the previous point.
+
+        A seed density with alpha == beta keeps a UHF/UKS singlet on the
+        restricted solution for the whole profile (a dissociation scan never
+        breaks symmetry past the Coulson-Fischer point). While the profile is
+        still spin-symmetric and break-symmetry is on, the broken-symmetry
+        guess is tried too and the lower solution kept.
+        """
+        self._run_scf(mf, mol, method_name, dm0=dm_prev, force=True)
+        if dm_prev is None or not self._wants_broken_symmetry(method_name):
+            return
+        try:
+            dm_sym = np.asarray(mf.make_rdm1())
+            if dm_sym.ndim != 3 or np.abs(dm_sym[0] - dm_sym[1]).max() > 1e-4:
+                return  # already broken: follow it
+            e_sym, conv_sym = mf.e_tot, bool(getattr(mf, "converged", True))
+            dm_bs = self._broken_symmetry_guess(mf, mol)
+        except InterruptedError:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- keep the seeded solution
+            logger.info("broken-symmetry retry skipped: %s", exc)
+            return
+        mf.kernel(dm0=dm_bs)
+        self._check_stop()
+        if getattr(mf, "converged", True) and mf.e_tot < e_sym - 1e-6:
+            self._log("broken-symmetry solution is lower; following it. ")
+            return
+        mf.kernel(dm0=dm_sym)  # back to the symmetric solution
+        self._check_stop()
+        if not conv_sym:
+            mf.converged = False
 
     def _hessian(self, mf, mol):
         """Analytic or (by choice) finite-difference Hessian. Raises
@@ -1024,6 +1249,11 @@ class PySCFWorker(QThread):
                 "WARNING: SCF did not converge before Frequency Analysis. Results may be inaccurate.\n"
             )
 
+        # Only a converged optimisation guarantees a stationary point.
+        stationary = True
+        if results.get("opt_converged") is not True:
+            stationary = self._check_stationary(mf)
+
         self._log("Calculating Hessian...\n")
         try:
             hessian = self._hessian(mf, mol)
@@ -1035,12 +1265,14 @@ class PySCFWorker(QThread):
             freq_res = thermo.harmonic_analysis(mol, hessian)
 
             self._log("Calculating Thermodynamic Properties...\n")
+            temperature = float(self.config.get("temperature", 298.15))
             t_data = thermo.thermo(
                 mf,
                 freq_res["freq_au"],
-                temperature=float(self.config.get("temperature", 298.15)),
+                temperature=temperature,
                 pressure=float(self.config.get("pressure", 101325)),
             )
+            t_data = self._fix_symmetry_number(t_data, mol, temperature)
 
             # Imaginary frequencies come back complex: store them as negative
             freqs = []
@@ -1058,7 +1290,10 @@ class PySCFWorker(QThread):
                 "intensities": _as_list(intensities)
                 if intensities is not None
                 else None,
-                "n_imaginary": self._report_imaginary_modes(freqs, job_type),
+                "n_imaginary": self._report_imaginary_modes(
+                    freqs, job_type, stationary
+                ),
+                "stationary": stationary,
             }
             self._log("Frequency Analysis Completed.\n")
             if t_data:
@@ -1196,6 +1431,19 @@ class PySCFWorker(QThread):
         except (OSError, TypeError, ValueError) as e_json:
             self._log(f"Warning: Failed to save TDDFT JSON: {e_json}\n")
 
+    def _dump_reference_chk(self, mf, chk_path):
+        """Write the reported SCF back to the checkpoint. A finite-difference
+        Hessian runs a scanner that keeps mf.chkfile and leaves the file at
+        its last displaced geometry, which reloading then showed."""
+        try:
+            from pyscf.scf import chkfile
+
+            chkfile.dump_scf(
+                mf.mol, chk_path, mf.e_tot, mf.mo_energy, mf.mo_coeff, mf.mo_occ
+            )
+        except Exception as exc:  # noqa: BLE001 -- the in-memory result stands
+            logger.warning("checkpoint not rewritten: %s", exc)
+
     def _finish(self, mf, chk_path, results):
         """SCF properties, MO data and the checkpoint path; emit the result."""
         self._check_stop()
@@ -1206,6 +1454,8 @@ class PySCFWorker(QThread):
 
         if mf.mo_energy is None or mf.mo_occ is None:
             self._log("Warning: No MO energy/occupancy data found.\n")
+        else:
+            self._dump_reference_chk(mf, chk_path)
         # Same classification LoadWorker applies to the checkpoint.
         scf_type, mo_energy, mo_occ = classify_mo_data(mf.mo_energy, mf.mo_occ)
         results.update(
@@ -1339,6 +1589,7 @@ class PySCFWorker(QThread):
             mol_step = gto.M(
                 atom="\n".join(new_xyz),
                 basis=mol.basis,
+                ecp=getattr(mol, "ecp", None) or {},
                 charge=mol.charge,
                 spin=mol.spin,
                 verbose=0,
@@ -1353,7 +1604,7 @@ class PySCFWorker(QThread):
             mf_step.chkfile = os.path.join(self.out_dir, f"scan_step_{i + 1}.chk")
             mf_step.verbose = 0
 
-            self._run_scf(mf_step, mol_step, method_name, dm0=dm_prev, force=True)
+            self._scan_point_scf(mf_step, mol_step, method_name, dm_prev)
             e_tot = mf_step.e_tot
 
             # An unconverged point can sit many kcal/mol off and would
@@ -1383,6 +1634,15 @@ class PySCFWorker(QThread):
 
             # Keep UI responsive-ish
             QThread.msleep(10)
+
+        if not scan_results and not self._stop_requested:
+            # e.g. a non-bonded distance/angle: the forced scan bond closes a
+            # ring and RDKit refuses to move it at every step.
+            raise RuntimeError(
+                "No scan point could be generated: RDKit cannot set this "
+                "coordinate (atoms in a ring, or not bonded). Use a relaxed "
+                "scan or choose bonded atoms."
+            )
 
         # Compile Results
         results["scan_results"] = scan_results
@@ -1429,7 +1689,7 @@ class PySCFWorker(QThread):
 
         # Ensure geometric is available
         try:
-            from pyscf.geomopt.geometric_solver import optimize
+            from pyscf.geomopt.geometric_solver import kernel as optimize
         except ImportError:
             self.error_signal.emit(
                 "Relaxed scan requires 'geometric' library. Install with: pip install geometric"
@@ -1488,6 +1748,7 @@ class PySCFWorker(QThread):
                 step_mol = gto.M(
                     atom=atom_str_pyscf,
                     basis=basis,
+                    ecp=getattr(mol, "ecp", None) or {},
                     charge=charge,
                     spin=spin_2s,
                     verbose=0,
@@ -1522,10 +1783,18 @@ class PySCFWorker(QThread):
                     self._log(f"  Warning: Failed to seed initial guess: {e_seed}\n")
                 # --------------------------------------------------------
 
-                self._run_scf(step_mf, step_mol, method_name, dm0=dm_prev, force=True)
-                mol_eq = optimize(
+                self._scan_point_scf(step_mf, step_mol, method_name, dm_prev)
+                # kernel(): optimize() would drop the convergence flag of a
+                # constrained optimisation that ran out of steps.
+                opt_conv, mol_eq = optimize(
                     step_mf, constraints=const_file, callback=self._check_stop
                 )
+                opt_conv = bool(opt_conv)
+                if not opt_conv:
+                    self._log(
+                        "  ** CONSTRAINED OPTIMIZATION NOT CONVERGED **: this "
+                        "point is not relaxed.\n"
+                    )
 
                 # Force an explicit SCF calculation on the final optimized structure
                 # to ensure the energy is 100% accurate and matches the mol_eq coordinates.
@@ -1537,7 +1806,9 @@ class PySCFWorker(QThread):
                     step_mf.reset(mol_eq)
                     e_tot = step_mf.kernel()
                     self._check_stop()
-                    step_converged = bool(getattr(step_mf, "converged", True))
+                    step_converged = (
+                        bool(getattr(step_mf, "converged", True)) and opt_conv
+                    )
                     if step_converged:
                         dm_prev = step_mf.make_rdm1()
                     self._log(f"  ✓ Final optimized energy: {e_tot:.8f} Ha\n")
@@ -1545,18 +1816,14 @@ class PySCFWorker(QThread):
                 except InterruptedError:
                     raise
                 except Exception as e:  # noqa: BLE001
-                    self._log(f"  ⚠ Failed final SCF, attempting fallback... {e}\n")
-                    step_converged = False
-                    if hasattr(step_mf, "e_tot") and step_mf.e_tot is not None:
-                        e_tot = step_mf.e_tot
-                    else:
-                        # Recording 0.0 Ha put a ~76 Hartree spike in the
-                        # energy profile that reads as a real barrier.
-                        self._log(
-                            "  ⚠ No usable energy for this point; dropping it "
-                            "from the scan.\n"
-                        )
-                        continue
+                    # reset() keeps e_tot from the SCF before the optimisation,
+                    # i.e. another geometry and constraint value: never use it.
+                    # (Recording 0.0 Ha put a ~76 Hartree spike in the profile.)
+                    self._log(
+                        f"  ⚠ Final SCF failed ({e}); no usable energy for this "
+                        "point, dropping it from the scan.\n"
+                    )
+                    continue
 
                 # Capture optimized geometry
                 current_coords = mol_eq.atom_coords(unit="Ang")
@@ -1629,6 +1896,8 @@ class PySCFWorker(QThread):
 
                 if step_converged:
                     self._log(f"  ✓ Converged: E = {e_tot:.8f} Ha\n")
+                elif not opt_conv:
+                    self._log(f"  ** OPTIMIZATION NOT CONVERGED **: E = {e_tot:.8f} Ha\n")
                 else:
                     self._log(f"  ** SCF NOT CONVERGED **: E = {e_tot:.8f} Ha\n")
 
