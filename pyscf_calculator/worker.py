@@ -1802,10 +1802,36 @@ class PySCFWorker(QThread):
             raise
         except Exception as e_td:  # noqa: BLE001 -- a failed TDDFT must not lose the SCF result
             self._log(f"TDDFT calculation failed: {e_td}\n{traceback.format_exc()}\n")
+            # Tell the user (the ground-state results are still emitted by
+            # _finish); a log line alone read as a successful TDDFT job.
+            self.error_signal.emit(
+                f"TDDFT calculation failed: {e_td}\n\n"
+                "No excited states were computed. The ground-state (SCF) "
+                "results are kept and shown."
+            )
 
     _TDDFT_HEADER = (
         f"{'State':<6} {'Energy (eV)':<12} {'Wavelen (nm)':<12} {'Osc. Str.':<10}"
     )
+    # Below this an excitation energy is zero within the accuracy of the
+    # roots: a degenerate (e.g. OH 2Pi) or unstable ground state, not a
+    # physical excitation, and its "wavelength" (0.01 eV -> 1e5 nm) is noise.
+    _TDDFT_NEAR_ZERO_EV = 0.05
+
+    @staticmethod
+    def _tddft_converged_flags(td_conv, n):
+        """Per-state convergence flags (True when PySCF gives none)."""
+        if td_conv is None:
+            return [True] * n
+        try:
+            arr = np.atleast_1d(np.asarray(td_conv, dtype=bool)).ravel()
+        except (TypeError, ValueError):
+            return [True] * n
+        if arr.size == n:
+            return [bool(x) for x in arr]
+        if arr.size == 1:
+            return [bool(arr[0])] * n
+        return [True] * n
 
     def _tddft_rows(self, td_obj, e_ground):
         """Per-state rows (logged as a table): eV, nm, oscillator strength."""
@@ -1826,30 +1852,39 @@ class PySCFWorker(QThread):
             exc_au = [e - e_ground for e in energies_exc]
         exc_au = [float(x) for x in exc_au]
 
-        td_conv = getattr(td_obj, "converged", None)
-        if td_conv is not None and not np.all(td_conv):
+        conv = self._tddft_converged_flags(
+            getattr(td_obj, "converged", None), len(energies_exc)
+        )
+        if not all(conv):
+            bad = ", ".join(str(i + 1) for i, c in enumerate(conv) if not c)
             self._log(
-                "WARNING: not all excited states converged; "
-                "treat the affected states with caution.\n"
+                "WARNING: not all excited states converged "
+                f"(unconverged: {bad}); treat the affected states with caution.\n"
             )
 
         self._log("\n===== TDDFT Results =====\n")
         self._log(self._TDDFT_HEADER + "\n" + "-" * 45 + "\n")
         rows = []
-        n_nonpositive = 0
+        n_near_zero = 0
+        n_negative = 0
         for i, e_exc_tot in enumerate(energies_exc):
             exc_ev = exc_au[i] * _HARTREE_TO_EV
-            # A zero or negative excitation energy has no wavelength: it
-            # means the ground state is unstable (a lower solution exists).
-            if exc_ev > 1e-6:
+            # A zero, near-zero or negative excitation energy has no
+            # meaningful wavelength: the ground state is degenerate or
+            # unstable (see _TDDFT_NEAR_ZERO_EV).
+            if exc_ev > self._TDDFT_NEAR_ZERO_EV:
                 exc_nm = _HC_EV_NM / exc_ev
                 nm_txt = f"{exc_nm:<12.2f}"
             else:
                 exc_nm = None
                 nm_txt = f"{'n/a':<12}"
-                n_nonpositive += 1
+                if exc_ev < -self._TDDFT_NEAR_ZERO_EV:
+                    n_negative += 1
+                else:
+                    n_near_zero += 1
             osc = oscs[i] if i < len(oscs) else 0.0
-            self._log(f"{i + 1:<6} {exc_ev:<12.4f} {nm_txt} {osc:<10.4f}\n")
+            mark = "" if conv[i] else "  (not converged)"
+            self._log(f"{i + 1:<6} {exc_ev:<12.4f} {nm_txt} {osc:<10.4f}{mark}\n")
             rows.append(
                 {
                     "state": i + 1,
@@ -1857,16 +1892,25 @@ class PySCFWorker(QThread):
                     "excitation_energy_ev": exc_ev,
                     "wavelength_nm": exc_nm,
                     "oscillator_strength": osc,
+                    "converged": conv[i],
                 }
             )
         self._log("-" * 45 + "\n")
-        if n_nonpositive:
+        if n_near_zero:
             self._log(
-                f"WARNING: {n_nonpositive} excitation energ"
-                f"{'y is' if n_nonpositive == 1 else 'ies are'} zero or negative. "
-                "The SCF ground state is unstable (a lower-energy solution "
-                "exists, e.g. broken symmetry or another spin state); these "
-                "excited states are not physical.\n"
+                f"WARNING: {n_near_zero} state"
+                f"{' has' if n_near_zero == 1 else 's have'} a zero or near-zero "
+                f"excitation energy (|E| <= {self._TDDFT_NEAR_ZERO_EV} eV): "
+                "degenerate or unstable ground state; not a physical "
+                "excitation.\n"
+            )
+        if n_negative:
+            self._log(
+                f"WARNING: {n_negative} excitation energ"
+                f"{'y is' if n_negative == 1 else 'ies are'} negative: the SCF "
+                "ground state is unstable (a lower-energy solution exists, "
+                "e.g. broken symmetry or another spin state); not a physical "
+                "excitation.\n"
             )
         return rows
 
@@ -1883,7 +1927,9 @@ class PySCFWorker(QThread):
                         if r["wavelength_nm"] is not None
                         else f"{'n/a':<12}"
                     )
-                    + f" {r['oscillator_strength']:<10.4f}\n"
+                    + f" {r['oscillator_strength']:<10.4f}"
+                    + ("" if r.get("converged", True) else "  (not converged)")
+                    + "\n"
                     for r in rows
                 )
             self._log(f"TDDFT results saved to: {res_file}\n")
@@ -1964,10 +2010,9 @@ class PySCFWorker(QThread):
 
         rd_mol = mol_from_xyz_block(self.xyz_str)
         if not rd_mol:
-            self.error_signal.emit(
-                "Failed to create RDKit molecule from XYZ for scanning."
-            )
-            return
+            # raise, not emit-and-return: the job must end as a failure
+            # instead of going on to emit an empty result and "finished".
+            raise RuntimeError("Failed to create RDKit molecule from XYZ for scanning.")
 
         # Ensure connectivity exists for the scan atoms (needed for Set*Deg/Length)
         rw_mol = Chem.RWMol(rd_mol)
@@ -2168,16 +2213,17 @@ class PySCFWorker(QThread):
         try:
             from pyscf.geomopt.geometric_solver import kernel as optimize
         except ImportError:
-            self.error_signal.emit(
+            # a failure, not an empty scan result (see run_rigid_scan)
+            raise RuntimeError(
                 "Relaxed scan requires 'geometric' library. Install with: pip install geometric"
-            )
-            return
+            ) from None
 
         # Ensure initial molecule is converged so we have a good starting checkpoint for Step 0
         if not mf.e_tot:
             self._log("Ensuring initial SCF convergence before scanning...\n")
             self._run_scf(mf, mol, method_name)
         dm_prev = mf.make_rdm1() if getattr(mf, "converged", False) else None
+        failure = None  # the last point that failed or was dropped, if any
 
         for i, val in enumerate(scan_values):
             # Cooperative stop check
@@ -2302,6 +2348,7 @@ class PySCFWorker(QThread):
                         f"  ⚠ Final SCF failed ({e}); no usable energy for this "
                         "point, dropping it from the scan.\n"
                     )
+                    failure = f"step {i + 1}: final SCF failed ({e})"
                     continue
 
                 # Capture optimized geometry
@@ -2399,8 +2446,27 @@ class PySCFWorker(QThread):
             except Exception as e:  # noqa: BLE001
                 self._log(f"  ✗ Optimization step {i + 1} failed: {e}\n")
                 self._log(traceback.format_exc())
+                failure = f"step {i + 1} failed: {e}"
                 # Break scan on failure
                 break
+
+        if not self._stop_requested:
+            if not scan_results:
+                # Reporting success here opened an empty profile plot.
+                raise RuntimeError(
+                    "Relaxed scan produced no point"
+                    + (f" (last problem: {failure})" if failure else "")
+                    + ". See the log for details."
+                )
+            if len(scan_results) < steps:
+                msg = (
+                    f"Relaxed scan incomplete: only {len(scan_results)} of "
+                    f"{steps} point(s) were computed"
+                    + (f" (last problem: {failure})" if failure else "")
+                    + "."
+                )
+                logger.warning(msg)
+                self._log(f"\n*** WARNING: {msg} ***\n")
 
         # Compile Results
         results["scan_results"] = scan_results
@@ -2502,7 +2568,16 @@ class PropertyWorker(QThread):
         raise ValueError(f"Unknown task format: {task}")
 
     @staticmethod
-    def relative_label(idx, homo_idx, lumo_idx):
+    def relative_label(idx, homo_idx, lumo_idx, occ=None):
+        """HOMO-n / LUMO+n name of MO idx. With a restricted open-shell
+        occupation (1-D, 0/1/2) a singly occupied orbital is "SOMO" (the
+        highest) or "SOMO-n", as the energy diagram labels it."""
+        if occ is not None and np.ndim(occ) == 1 and 0 <= idx < len(occ):
+            occ_f = np.asarray(occ, dtype=float)
+            singly = np.abs(occ_f - 1.0) < 0.1  # as the diagram tests it
+            if singly[idx]:
+                n_above = int(np.count_nonzero(singly[idx + 1 :]))
+                return "SOMO" if n_above == 0 else f"SOMO-{n_above}"
         if idx <= homo_idx:
             diff = homo_idx - idx
             return "HOMO" if diff == 0 else f"HOMO-{diff}"
@@ -2622,7 +2697,10 @@ class PropertyWorker(QThread):
             self._log(f"Orbital index {idx} out of bounds for {task}\n")
             return []
 
-        label = self.relative_label(idx, homo_idx, lumo_idx)
+        # restricted open-shell: name a SOMO "SOMO", as the diagram does
+        label = self.relative_label(
+            idx, homo_idx, lumo_idx, None if is_uhf or np.ndim(mo_occ) != 1 else occ
+        )
         spin_char = ("b" if use_beta else "a") if is_uhf else ""
         fname = f"{idx + 1:03d}{spin_char}_{label}.cube"  # 1-based in the name
         f_path = self._unique_path(os.path.join(self.out_dir, fname))

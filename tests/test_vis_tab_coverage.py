@@ -521,7 +521,8 @@ class TestPopulateAnalysisOptions(unittest.TestCase):
         self.assertIn("MO 3_HOMO", tasks)
         self.assertIn("MO 2_HOMO-1", tasks)
         self.assertIn("MO 1_HOMO-2", tasks)
-        self.assertEqual(len(tasks), 1 + 5 + 3)  # ESP + LUMOs + 3 HOMOs
+        # ESP + LUMOs (only the 2 virtual orbitals of 5 MOs) + 3 HOMOs
+        self.assertEqual(len(tasks), 1 + 2 + 3)
 
     def test_uhf_adds_spin_density_and_alpha_beta_items(self):
         vt = _make_vis_tab(
@@ -550,7 +551,7 @@ class TestPopulateAnalysisOptions(unittest.TestCase):
         self.assertIn("MO 3_HOMO", tasks)
         self.assertIn("MO 2_HOMO-1", tasks)
         self.assertIn("MO 1_HOMO-2", tasks)
-        self.assertEqual(len(tasks), 10)
+        self.assertEqual(len(tasks), 2 + 2 + 3)  # ESP, SD, 2 virtuals, 3 SOMOs
 
 
 # ---------------------------------------------------------------------------
@@ -695,8 +696,9 @@ class TestOnPropResults(
         ):
             vt.on_prop_results({"files": ["/d/1_homo.cube", "/d/esp.cube"]})
         self.assertEqual(vt.file_list.count(), 2)
-        mock_sel.assert_called_once()
-        selected_item = mock_sel.call_args[0][0]
+        # Made current: currentItemChanged loads it -- not a second explicit load
+        mock_sel.assert_not_called()
+        selected_item = vt.file_list.currentItem()
         self.assertTrue(selected_item.toolTip().endswith("esp.cube"))
 
     def test_falls_back_to_last_new_file_when_no_esp(self):
@@ -711,7 +713,8 @@ class TestOnPropResults(
             patch.object(vt, "on_file_selected") as mock_sel,
         ):
             vt.on_prop_results({"files": ["/d/1_homo.cube", "/d/2_lumo.cube"]})
-        mock_sel.assert_called_once()
+        mock_sel.assert_not_called()  # loaded through currentItemChanged
+        self.assertTrue(vt.file_list.currentItem().toolTip().endswith("2_lumo.cube"))
 
     def test_no_new_files_no_selection(self):
         vt = _make_vis_tab()
@@ -835,7 +838,8 @@ class TestSwitchToMappedMode(unittest.TestCase):
             vt.switch_to_mapped_mode("/d/density.cube", "/d/esp.cube")
         self.assertEqual(vt.mode, "mapped")
         mock_upd.assert_called_once()
-        vt.m_min_spin.setValue.assert_called_once_with(-0.02)
+        # symmetric about zero, so zero potential is the neutral colour
+        vt.m_min_spin.setValue.assert_called_once_with(-0.03)
         vt.m_max_spin.setValue.assert_called_once_with(0.03)
 
     def test_narrow_range_padded(self):
@@ -914,8 +918,13 @@ class TestFitMappedRange(unittest.TestCase):
         vt.m_max_spin.maximum.return_value = 1.0
         with patch.object(vt, "update_mapped_vis") as mock_upd:
             vt.fit_mapped_range()
-        vt.m_min_spin.setMinimum.assert_called_once_with(-6.0)
-        vt.m_max_spin.setMaximum.assert_called_once_with(6.0)
+        # both spins can hold both values (Fit used to widen one side only)
+        for spin in (vt.m_min_spin, vt.m_max_spin):
+            lo, hi = spin.setRange.call_args[0]
+            self.assertLessEqual(lo, -5.0)
+            self.assertGreaterEqual(hi, 5.0)
+        vt.m_min_spin.setValue.assert_called_once_with(-5.0)
+        vt.m_max_spin.setValue.assert_called_once_with(5.0)
         mock_upd.assert_called_once()
 
     def test_narrow_range_padded(self):
@@ -1188,7 +1197,9 @@ class TestLoadFileByPath(unittest.TestCase):
             patch.object(vt, "on_file_selected") as mock_sel,
         ):
             vt.load_file_by_path("/d/x.cube")
-        mock_sel.assert_called_once_with(item)
+        # made current: currentItemChanged loads it (no second explicit load)
+        self.assertIs(vt.file_list.currentItem(), item)
+        mock_sel.assert_not_called()
 
     def test_not_found_falls_back_to_standard_mode(self):
         vt = _make_vis_tab()
@@ -1292,7 +1303,16 @@ class TestOnCalculationFinished(unittest.TestCase):
         mock_load.assert_called_once_with(
             "/d/out", update_structure=True, is_opt_job=True
         )
-        vt.result_path_display.setText.assert_called_once_with("/d/out")
+        # the display follows the load (a scan folder must not show here)
+        vt.result_path_display.setText.assert_not_called()
+
+    def test_single_point_does_not_update_structure(self):
+        vt = _make_vis_tab()
+        with patch.object(vt, "load_result_folder") as mock_load:
+            vt.on_calculation_finished({"out_dir": "/d/out"})
+        mock_load.assert_called_once_with(
+            "/d/out", update_structure=False, is_opt_job=False
+        )
 
 
 class TestCloseFreqWindow(unittest.TestCase):

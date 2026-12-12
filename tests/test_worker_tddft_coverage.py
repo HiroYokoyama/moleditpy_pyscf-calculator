@@ -260,7 +260,7 @@ class TestTddftResults(unittest.TestCase):
         w, results, _out_dir, _ = _run(_base_config(), FakeMF(e_tot=-1.0), td)
         self.assertIsNone(results["tddft_data"][0]["wavelength_nm"])
         all_logs = " ".join(str(c) for c in w.log_signal.emit.call_args_list)
-        self.assertIn("ground state is unstable", all_logs)
+        self.assertIn("degenerate or unstable ground state", all_logs)
 
     def test_negative_excitation_has_no_wavelength_and_files_are_written(self):
         # a negative excitation energy (unstable reference) used to give a
@@ -299,7 +299,10 @@ class TestTddftResults(unittest.TestCase):
         td.kernel.side_effect = RuntimeError("TDDFT diverged")
         w, results, _out_dir, _ = _run(_base_config(), FakeMF(e_tot=-1.0), td)
         w.finished_signal.emit.assert_called_once()
-        w.error_signal.emit.assert_not_called()
+        # reported to the user, but the SCF result is still emitted
+        w.error_signal.emit.assert_called_once()
+        self.assertIn("TDDFT calculation failed", w.error_signal.emit.call_args[0][0])
+        w.result_signal.emit.assert_called_once()
         all_logs = " ".join(str(c) for c in w.log_signal.emit.call_args_list)
         self.assertIn("TDDFT calculation failed", all_logs)
         self.assertNotIn("tddft_data", results or {})

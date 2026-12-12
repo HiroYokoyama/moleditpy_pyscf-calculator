@@ -8,6 +8,62 @@ Bugs that produced wrong results without any visible error are marked
 of them looked plausible on screen, so files and figures made with an affected
 version are worth checking.
 
+## 5.1.0 — unreleased
+
+Display fixes. The numbers the calculations produce were already right; these
+fixes stop the results window from showing them wrongly or out of date.
+
+- **Wrong display, up to 5.0.4: a single-point, frequency or TDDFT job
+  replaced the molecule in the editor with the checkpoint geometry,** losing
+  edits made since. Only optimizations (or an explicit load of a folder) now
+  update the editor, and "Load Optimized Structure" is offered only for
+  optimizations.
+- **Wrong display, up to 5.0.4: the results panel could name one folder while
+  showing another.** A failed load kept the previous result under the new
+  folder name, a scan job left analysis pointed at the previous result, and
+  reopening a project could auto-load an older result because the history did
+  not move re-loaded folders to the end (it is now also capped at 10).
+- **Wrong display, up to 5.0.4: unconverged TDDFT states were listed like
+  converged ones.** The table, the saved JSON, the text summary and the CSV
+  now carry a converged flag and mark unconverged states. Zero or near-zero
+  excitation energies (|E| <= 0.05 eV) get no wavelength and a warning, and a
+  TDDFT run that fails is reported as an error instead of only being logged.
+- **Wrong display, up to 5.0.4: opening a scan could change the molecule's
+  charge or radical state** (a methyl radical became CH3-). The scan viewer now
+  keeps the document's bonds, charges and radicals, and the document follows
+  the view after Dynamic Bonds is turned off again.
+- **Wrong display, up to 5.0.4: normal modes were animated on the wrong atoms
+  when the editor's atom order differed from the job,** and a different atom
+  count raised an error. A mismatch now disables the animation with a note;
+  the frequency list and spectrum still work.
+- **Wrong display, up to 5.0.4: the thermochemistry table rounded entropies and
+  heat capacities to six decimals of Eh/K** (S_tot read 0.000072). They are now
+  in J/(mol K), rows have readable labels, and CSV export keeps full precision.
+- **Wrong display, up to 5.0.4: a relaxed scan with no successful point was
+  reported as a success,** and some rigid-scan setup failures still wrote
+  results. These now end as errors; an incomplete relaxed scan warns.
+- IR spectrum: the curve is sampled finely enough for narrow broadening, sticks
+  and curve share one scale, and the default range extends past the highest
+  frequency (X–H stretches above 4000 cm⁻¹ were hidden).
+- ESP maps: the colour range is symmetric about zero by default and with Fit,
+  Fit and Min/Max are no longer clamped, Min > Max no longer falls back to the
+  data range, and the colour bar is labelled "ESP (a.u.)". Unreadable cubes,
+  failed ESP/density pairs and ESP cubes that do not cover the surface are
+  reported in the panel, and multi-dataset cubes say which dataset is shown.
+- Energy diagram: degenerate levels are drawn side by side and each is
+  clickable, Hartree ticks no longer repeat, labels no longer overlap the axis
+  in two-column mode, Save PNG adds the extension and reports failures, and the
+  ROKS singly occupied orbital is called SOMO everywhere, including its cube
+  file name.
+- Orbital list: each cube is loaded once per selection and re-clicking keeps
+  the isovalue; UHF and ROKS cubes that already exist are greyed out; ROKS
+  with several unpaired electrons lists SOMO, SOMO-1, …; LUMO+n items stop at
+  the number of orbitals.
+- Scan plot: the hover tooltip works, step numbers match the CSV, a cleared
+  highlight stays cleared, and Save CSV puts the unit in the header.
+- Frequency window: closing it redraws the restored molecule, changing the
+  frequency scale keeps the selected mode, and the play button resets.
+
 ## 5.0.4 — 2026-12-12
 
 - **Wrong results, up to 5.0.3: def2, ma-def2 and LANL2 basis sets ran

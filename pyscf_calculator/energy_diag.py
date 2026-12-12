@@ -25,6 +25,20 @@ except ImportError:
 
 
 class EnergyDiagramDialog(QDialog):
+    # Levels closer than this (Hartree) are drawn side by side as one
+    # degenerate set (e.g. the pi / pi* pairs of N2 and O2).
+    _DEGENERATE_TOL = 1e-4
+
+    @staticmethod
+    def _tick_decimals(step):
+        """Decimals for axis labels: enough that ticks one step apart never
+        print alike (0.005 -> 3), at least the 2 the eV axis always used."""
+        try:
+            needed = -math.floor(math.log10(abs(step)) + 1e-9)
+        except (ValueError, OverflowError):
+            return 2
+        return max(2, min(8, needed))
+
     def __init__(self, mo_data, parent=None, result_dir=None):
         super().__init__(parent)
         self.result_dir = result_dir
@@ -124,6 +138,9 @@ class EnergyDiagramDialog(QDialog):
             self.occ_a = safe_occ(self.occupations)
             self.energies_b = []
             self.occ_b = []
+
+        if self.is_uhf:
+            self.resize(560, 600)  # two columns need the room
 
         all_e = self.energies_a + self.energies_b
 
@@ -424,35 +441,34 @@ class EnergyDiagramDialog(QDialog):
         fname, _ = QFileDialog.getSaveFileName(
             self, "Save Diagram", "orbital_diagram.png", "Images (*.png)"
         )
-        if fname:
-            # Hide UI controls before grabbing screenshot
-            widgets_to_restore = []
+        if not fname:
+            return
+        # Without a suffix Qt cannot tell the format and writes nothing.
+        if not os.path.splitext(fname)[1]:
+            fname += ".png"
 
-            # Hide top buttons and bottom label
-            if getattr(self, "unit_combo", None) is not None:
-                self.unit_combo.setVisible(False)
-                widgets_to_restore.append(self.unit_combo)
-
-            if getattr(self, "lbl_unit", None) is not None:
-                self.lbl_unit.setVisible(False)
-                widgets_to_restore.append(self.lbl_unit)
-
-            if getattr(self, "btn_save", None) is not None:
-                self.btn_save.setVisible(False)
-                widgets_to_restore.append(self.btn_save)
-
-            if getattr(self, "status_label", None) is not None:
-                self.status_label.setVisible(False)
-                widgets_to_restore.append(self.status_label)
-
+        # Hide UI controls before grabbing screenshot
+        widgets_to_restore = []
+        ok = False
+        for name in ("unit_combo", "lbl_unit", "btn_save", "status_label"):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget.setVisible(False)
+                widgets_to_restore.append(widget)
+        try:
             QApplication.processEvents()  # Ensure hidden
-
             pix = self.grab()
-            pix.save(fname)
-
+            ok = pix.save(fname)
+        finally:
             # Restore
-            for w in widgets_to_restore:
-                w.setVisible(True)
+            for widget in widgets_to_restore:
+                widget.setVisible(True)
+        if not ok:
+            QMessageBox.critical(
+                self, "Save Failed", f"Could not save the diagram to:\n{fname}"
+            )
+        else:
+            self.status_label.setText(f"Saved: {os.path.basename(fname)}")
 
     def update_unit(self, text):
         self.update()
@@ -495,17 +511,8 @@ class EnergyDiagramDialog(QDialog):
             rel = (val - min_e) / range_e
             return (h - margin_bottom) - (rel * draw_h)
 
-        # --- Draw Axis ---
-        pen_axis = QPen(QColor("black"), 2)
-        painter.setPen(pen_axis)
-        painter.drawLine(
-            60, margin_top, 60, h - margin_bottom
-        )  # Shifted right for labels
-
-        # Draw Unit Label
         font_axis = QFont("Arial", 10)
         painter.setFont(font_axis)
-        painter.drawText(5, margin_top - 10, unit_label_str)
 
         # Dynamic Ticks (Round Numbers in Display Units)
         # 1. Determine Range in Display Units
@@ -536,48 +543,60 @@ class EnergyDiagramDialog(QDialog):
         if step <= 0:
             step = 1.0
 
-        # 3. Find First Tick in Display Units
-        start_tick_disp = math.ceil(min_disp / step) * step
-
-        # 4. Loop Ticks
-        current_tick_disp = start_tick_disp
-        # Use epsilon to handle float precision in loop
-        while current_tick_disp <= max_disp + (step * 0.001):
-            # Convert back to Internal Units for Y position
-            val_internal = current_tick_disp / factor
-            y = val_to_y(val_internal)
-
+        # 3. Tick values as integer multiples of the step (no float drift),
+        # with enough decimals that neighbouring ticks never print alike.
+        decimals = self._tick_decimals(step)
+        ticks = []
+        k_first = math.ceil(min_disp / step - 1e-9)
+        k_last = math.floor(max_disp / step + 1e-3)
+        for k in range(k_first, min(k_last, k_first + 200) + 1):
+            tick_disp = k * step
+            y = val_to_y(tick_disp / factor)
             if margin_top <= y <= (h - margin_bottom):
-                painter.drawLine(55, int(y), 60, int(y))  # Tick mark
+                label = f"{tick_disp:.{decimals}f}"
+                if label.startswith("-") and float(label) == 0.0:
+                    label = label[1:]  # "-0.00"
+                ticks.append((y, label))
 
-                # Label (Use display value directly)
-                label = f"{current_tick_disp:.2f}"
+        fm_axis = painter.fontMetrics()
+        tick_w = max((fm_axis.horizontalAdvance(t) for _, t in ticks), default=0)
+        axis_x = max(60, tick_w + 20)
 
-                # Right align text to x=50, Vertically Center
-                painter.drawText(
-                    5,
-                    int(y) - 10,
-                    45,
-                    20,
-                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                    label,
-                )
+        # --- Draw Axis ---
+        pen_axis = QPen(QColor("black"), 2)
+        painter.setPen(pen_axis)
+        painter.drawLine(axis_x, margin_top, axis_x, h - margin_bottom)
 
-            current_tick_disp += step
+        # Draw Unit Label
+        painter.drawText(5, margin_top - 10, unit_label_str)
+
+        for y, label in ticks:
+            painter.drawLine(axis_x - 5, int(y), axis_x, int(y))  # Tick mark
+            # Right align text 10 px left of the axis, vertically centred
+            painter.drawText(
+                5,
+                int(y) - 10,
+                axis_x - 15,
+                20,
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                label,
+            )
 
         # Draw Levels
-        font = QFont("Arial", 12)
+        two_cols = bool(self.is_uhf)
+        # smaller text in two-column mode so both columns fit side by side
+        font = QFont("Arial", 10 if two_cols else 12)
+        font_group = QFont("Arial", 10)
+        f_icon = QFont("Arial", 16, QFont.Weight.Bold)
+        painter.setFont(font_group)
+        fm_group = painter.fontMetrics()
         painter.setFont(font)
+        fm = painter.fontMetrics()
 
-        cols = 1 if not self.is_uhf else 2
-        # Tighter layout for smaller window
-        # Left margin for axis must fit Axis Ticks (x=50) AND Energy Labels (Orbital specific)
-        left_margin = 120
-        right_margin = 10  # Only for window edge, but column width absorbs text space
-        avail_w = w - left_margin - right_margin
+        e_decimals = 2 if unit == "eV" else 4
 
-        level_w = 50  # Fixed compact width (pixels)
-        padding_left = 10  # Space from column start
+        def energy_text(e):
+            return f"{e * factor:.{e_decimals}f} {unit_label_str}"
 
         def find_somo_indices(energies_a, occ_a, energies_b, occ_b):
             """Find orbitals where Alpha is occupied but Beta is not (SOMO)"""
@@ -601,178 +620,190 @@ class EnergyDiagramDialog(QDialog):
         else:
             somo_set = set()
 
-        def draw_levels(energies, occs, col_idx, title):
-            total_w = self.width()
+        # Orbitals named "SOMO" / "SOMO-n" (restricted open shell only: a
+        # UHF alpha/beta pair are different orbitals and keep HOMO/LUMO).
+        if self.roks_split:
+            named_somos = sorted(somo_set)
+        elif not self.is_uhf:
+            named_somos = [
+                i for i, o in enumerate(self.occ_a) if abs(o - 1.0) < 0.1
+            ]
+        else:
+            named_somos = []
 
-            # Centering Logic
-            if not self.is_uhf:
-                center_of_window = total_w / 2
-                line_center_x = center_of_window
+        def level_label(i_orig, homo_idx):
+            if i_orig in named_somos:
+                n_above = sum(1 for j in named_somos if j > i_orig)
+                return "SOMO" if n_above == 0 else f"SOMO-{n_above}"
+            if i_orig <= homo_idx:
+                diff = homo_idx - i_orig
+                return "HOMO" if diff == 0 else f"HOMO-{diff}"
+            diff = i_orig - (homo_idx + 1)
+            return "LUMO" if diff == 0 else f"LUMO+{diff}"
 
-                # Reverse calculate col_start
-                raw_col_start = line_center_x - (level_w / 2) - padding_left
+        def column_groups(energies):
+            """Visible levels, bottom-up, with (near-)degenerate ones
+            (within _DEGENERATE_TOL Ha) collected into one group, each
+            group ordered by orbital index (drawn left to right)."""
+            visible = sorted(
+                (e, i) for i, e in enumerate(energies) if min_e <= e <= max_e
+            )
+            groups = []
+            for e, i in visible:
+                if groups and abs(e - groups[-1][0][0]) < self._DEGENERATE_TOL:
+                    groups[-1].append((e, i))
+                else:
+                    groups.append([(e, i)])
+            return [sorted(g, key=lambda t: t[1]) for g in groups]
 
-                # CLAMP against left_margin to prevent clipping of energy labels
-                col_start = max(raw_col_start, left_margin)
+        columns = (
+            [
+                (self.energies_a, self.occ_a, "Alpha"),
+                (self.energies_b, self.occ_b, "Beta"),
+            ]
+            if two_cols
+            else [(self.energies_a, self.occ_a, "Orbitals")]
+        )
+
+        x_left = axis_x + 8  # no energy text on or left of the axis
+        right_margin = 10
+        col_gap = 12  # between one column's labels and the next's energies
+        gap = 6  # between side-by-side degenerate levels
+        col_w = (w - x_left - right_margin) / len(columns)
+
+        for col_idx, (energies, occs, title) in enumerate(columns):
+            col_x0 = x_left + col_idx * col_w
+
+            # ROKS columns share the spatial orbitals: name them alike, by
+            # the alpha (total) occupation.
+            label_occ = self.occ_a if self.roks_split else occs
+            homo_idx = -1
+            for i, o in enumerate(label_occ):
+                if o > 0:
+                    homo_idx = i
+
+            groups = column_groups(energies)
+            labels = {
+                i: level_label(i, homo_idx) for g in groups for _e, i in g
+            }
+
+            def group_label_w(g, labels=labels):
+                if len(g) == 1:
+                    return fm.horizontalAdvance(labels[g[0][1]])
+                return max(fm_group.horizontalAdvance(labels[i]) for _e, i in g)
+
+            e_w = max(
+                (fm.horizontalAdvance(energy_text(g[0][0])) for g in groups),
+                default=0,
+            )
+            l_w = max((group_label_w(g) for g in groups), default=0)
+            k_max = max((len(g) for g in groups), default=1)
+
+            # Level width: 50 px, narrower when the column is crowded
+            fixed = e_w + 4 + 4 + l_w + col_gap + (k_max - 1) * gap
+            level_w = max(16.0, min(50.0, (col_w - fixed) / k_max))
+            block_w = k_max * level_w + (k_max - 1) * gap
+
+            if two_cols:
+                lines_x0 = col_x0 + e_w + 4
             else:
-                # UKS Logic: Use calculated column widths respecting margins
-                u_col_width = avail_w / cols
-                col_start = left_margin + col_idx * u_col_width
-
-            target_x1 = col_start + padding_left
-            center_x = target_x1 + level_w / 2
+                # centred in the window, but never over the axis / ticks
+                lines_x0 = max(w / 2 - block_w / 2, col_x0 + e_w + 4)
+            center_x = lines_x0 + block_w / 2
 
             painter.setPen(QColor("black"))
+            painter.setFont(font)
 
             # Title with Electron Count
             n_elec = sum(occs)
             title_text = f"{title}\n({n_elec:.0f}e)"
-
-            fm = painter.fontMetrics()
-            lines = title_text.split("\n")
             y_title_base = 20
-
-            for line in lines:
+            for line in title_text.split("\n"):
                 t_w = fm.horizontalAdvance(line)
-                title_x = center_x - t_w / 2
-                painter.drawText(int(title_x), y_title_base, line)
+                painter.drawText(int(center_x - t_w / 2), y_title_base, line)
                 y_title_base += 15
 
-            homo_idx = -1
+            col_homo = -1
             for i, o in enumerate(occs):
                 if o > 0:
-                    homo_idx = i
-
-            # Lists
-            occupied_items = []
-            virtual_items = []
-
-            for (
-                i,
-                e,
-            ) in enumerate(energies):
-                if min_e <= e <= max_e:
-                    item = (i, e, occs[i])
-                    if occs[i] > 0:
-                        occupied_items.append(item)
-                    else:
-                        virtual_items.append(item)
-
-            occupied_items.sort(key=lambda x: x[1], reverse=True)
-            virtual_items.sort(key=lambda x: x[1], reverse=False)
+                    col_homo = i
 
             # Colors and Labels
             is_alpha_col = title == "Alpha"
             is_beta_col = title == "Beta"
-
-            # Color Definition
             if is_alpha_col:
-                col_occ = QColor(180, 50, 50)
-                col_vir = QColor(180, 50, 50)
+                color = QColor(180, 50, 50)
             elif is_beta_col:
-                col_occ = QColor(50, 50, 180)
-                col_vir = QColor(50, 50, 180)
+                color = QColor(50, 50, 180)
             else:
-                col_occ = QColor("black")
-                col_vir = QColor("black")
+                color = QColor("black")
 
-            def process_list(items, last_y_ref):
-                new_last_y = last_y_ref
-                for i_orig, e, occ_val in items:
-                    y = val_to_y(e)
+            for g in groups:
+                e = g[0][0]
+                y = val_to_y(e)
+                k = len(g)
+                g_w = k * level_w + (k - 1) * gap
+                gx0 = center_x - g_w / 2
 
+                # Energy value once per group, right-aligned left of it
+                painter.setPen(QColor("black"))
+                painter.setFont(font)
+                e_str = energy_text(e)
+                rect_e = QRect(int(gx0 - 4 - e_w), int(y) - 8, int(e_w), 16)
+                painter.drawText(
+                    rect_e,
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                    e_str,
+                )
+
+                label_x = int(gx0 + g_w) + 4
+                row_h = 14  # stacked group labels (10 pt)
+                for pos, (_e, i_orig) in enumerate(g):
+                    occ_val = occs[i_orig] if i_orig < len(occs) else 0.0
                     is_occ = occ_val > 0
-                    color = col_occ if is_occ else col_vir
+                    x1 = gx0 + pos * (level_w + gap)
+                    x2 = x1 + level_w
+
                     pen = QPen(color, 2)
-
                     is_somo = is_alpha_col and i_orig in somo_set
-                    is_homo = i_orig == homo_idx
-                    is_lumo = i_orig == homo_idx + 1
-
-                    # Highlight important levels
-                    if is_somo or is_homo or is_lumo:
-                        pen.setWidth(3)
-
+                    if is_somo or i_orig in (col_homo, col_homo + 1):
+                        pen.setWidth(3)  # Highlight important levels
                     painter.setPen(pen)
-                    x1 = center_x - level_w / 2
-                    x2 = center_x + level_w / 2
                     painter.drawLine(int(x1), int(y), int(x2), int(y))
 
                     # Electron Icons (Arrows)
                     if is_occ:
-                        painter.setPen(QColor("black"))
-                        f_icon = QFont("Arial", 16, QFont.Weight.Bold)
-                        painter.setFont(f_icon)
-
-                        arrow_txt = ""
                         if not self.is_uhf:
-                            if abs(occ_val - 1.0) < 0.1:
-                                arrow_txt = "↑"  # Singly occupied (ROKS)
-                            else:
-                                arrow_txt = "↑↓"  # Doubly occupied
+                            # singly occupied (ROKS) / doubly occupied
+                            arrow_txt = "↑" if abs(occ_val - 1.0) < 0.1 else "↑↓"
                         else:
-                            if is_alpha_col:
-                                arrow_txt = "↑"
-                            elif is_beta_col:
-                                arrow_txt = "↓"
-
+                            arrow_txt = "↑" if is_alpha_col else "↓"
+                        painter.setPen(QColor("black"))
+                        painter.setFont(f_icon)
                         rect_icon = QRect(int(x1), int(y) - 14, int(level_w), 28)
                         painter.drawText(
                             rect_icon, Qt.AlignmentFlag.AlignCenter, arrow_txt
                         )
 
-                        painter.setFont(font)
-
-                    # Label Logic
-                    label_txt = ""
-
-                    # 1. ROKS SOMO Special Case
-                    is_roks_somo = (not self.is_uhf) and (abs(occ_val - 1.0) < 0.1)
-
-                    if is_roks_somo or (self.roks_split and is_somo):
-                        label_txt = "SOMO"
-                    elif i_orig <= homo_idx:
-                        diff = homo_idx - i_orig
-                        if diff == 0:
-                            label_txt = "HOMO"
-                        else:
-                            label_txt = f"HOMO-{diff}"
-                    else:
-                        diff = i_orig - (homo_idx + 1)
-                        label_txt = "LUMO" if diff == 0 else f"LUMO+{diff}"
-
-                    if label_txt:
-                        painter.setPen(QColor("black"))
-                        painter.drawText(int(x2) + 4, int(y) + 4, label_txt)
-
-                    # Energy Values
-                    vis_e_str = f"{e * factor:.2f} {unit_label_str}"
+                    label_txt = labels[i_orig]
                     painter.setPen(QColor("black"))
-                    rect_e = QRect(int(x1) - 85, int(y) - 7, 80, 14)
-                    painter.drawText(
-                        rect_e,
-                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                        vis_e_str,
-                    )
+                    if k == 1:
+                        painter.setFont(font)
+                        painter.drawText(label_x, int(y) + 4, label_txt)
+                        # line plus its label, as before
+                        hit_w = level_w + 4 + fm.horizontalAdvance(label_txt)
+                    else:
+                        # one label per level, stacked in left-to-right order
+                        painter.setFont(font_group)
+                        row_y = y + (pos - (k - 1) / 2) * row_h
+                        painter.drawText(label_x, int(row_y) + 4, label_txt)
+                        hit_w = level_w  # each level of the group on its own
 
                     # Store Hit Zone
-                    r = QRect(int(x1), int(y) - 7, int(level_w + 80), 14)
-                    gen_label = label_txt if label_txt else f"MO_{i_orig + 1}"
-
+                    r = QRect(int(x1), int(y) - 7, int(hit_w), 14)
                     spin_suffix = ""
                     # ROKS columns share the spatial orbitals: one cube.
                     if self.is_uhf and not self.roks_split:
                         spin_suffix = "_A" if is_alpha_col else "_B"
 
-                    self.hit_zones.append((r, i_orig, gen_label, spin_suffix))
-
-                return new_last_y
-
-            process_list(occupied_items, -1000)
-            process_list(virtual_items, 10000)
-
-        if self.is_uhf:
-            draw_levels(self.energies_a, self.occ_a, 0, "Alpha")
-            draw_levels(self.energies_b, self.occ_b, 1, "Beta")
-        else:
-            draw_levels(self.energies_a, self.occ_a, 0, "Orbitals")
+                    self.hit_zones.append((r, i_orig, label_txt, spin_suffix))

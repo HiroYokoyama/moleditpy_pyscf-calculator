@@ -49,6 +49,28 @@ except ImportError:
     HAS_PIL = False
 
 
+def _same_atoms_new_coords(current, frame):
+    """A copy of current (bonds, charges, radicals kept) with frame's
+    coordinates, or None unless both have the same elements in order."""
+    try:
+        if current is None or current.GetNumAtoms() != frame.GetNumAtoms():
+            return None
+        if any(
+            a.GetAtomicNum() != b.GetAtomicNum()
+            for a, b in zip(current.GetAtoms(), frame.GetAtoms())
+        ):
+            return None
+        mol = Chem.Mol(current)
+        mol.RemoveAllConformers()
+        conf = Chem.Conformer(frame.GetConformer())
+        conf.Set3D(True)
+        mol.AddConformer(conf, assignId=True)
+        return mol
+    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        logger.warning("Could not reuse the current molecule's bonds: %s", exc)
+        return None
+
+
 class MplCanvas(FigureCanvasQTAgg):
     def __init__(self, parent=None, width=5, height=4, dpi=100):
         self.fig = Figure(figsize=(width, height), dpi=dpi)
@@ -104,15 +126,7 @@ class ScanResultDialog(QDialog):
         self.canvas.mpl_connect("motion_notify_event", self.on_hover)
 
         # Create annotation for tooltip (hidden by default)
-        self.annot = self.canvas.axes.annotate(
-            "",
-            xy=(0, 0),
-            xytext=(20, 20),
-            textcoords="offset points",
-            bbox={"boxstyle": "round", "fc": "w", "alpha": 0.9},
-            arrowprops={"arrowstyle": "->"},
-        )
-        self.annot.set_visible(False)
+        self.annot = self._make_annot()
 
         # 2. Controls
         ctrl_layout = QHBoxLayout()
@@ -150,7 +164,7 @@ class ScanResultDialog(QDialog):
         self.slider.valueChanged.connect(self.on_slider_change)
         ctrl_layout.addWidget(self.slider)
 
-        self.lbl_frame = QLabel("Frame: 0")
+        self.lbl_frame = QLabel(self._step_label(0))
         ctrl_layout.addWidget(self.lbl_frame)
 
         # Energy unit selector
@@ -201,6 +215,30 @@ class ScanResultDialog(QDialog):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.next_frame_auto)
 
+    def _make_annot(self):
+        """The hover tooltip, hidden. axes.clear() detaches it, so
+        plot_data() makes a new one after every clear."""
+        annot = self.canvas.axes.annotate(
+            "",
+            xy=(0, 0),
+            xytext=(20, 20),
+            textcoords="offset points",
+            bbox={"boxstyle": "round", "fc": "w", "alpha": 0.9},
+            arrowprops={"arrowstyle": "->"},
+        )
+        annot.set_visible(False)
+        return annot
+
+    def _step_label(self, idx):
+        """The scan step of frame idx, 1-based as in the CSV, the log and
+        the trajectory ("Step 1" is the first point)."""
+        step = idx + 1
+        try:
+            step = int(self.results[idx]["step"])
+        except (TypeError, IndexError, KeyError, ValueError):
+            pass
+        return f"Step: {step}"
+
     def _energy_settings(self):
         """(unit, is_relative) as chosen in the controls."""
         unit = (
@@ -240,6 +278,8 @@ class ScanResultDialog(QDialog):
         ylabel = f"{prefix} ({unit if unit in _UNIT_FACTORS else 'Hartree'})"
 
         self.canvas.axes.clear()
+        # clear() removed the tooltip from the axes: hovering never showed it
+        self.annot = self._make_annot()
         self.canvas.axes.plot(x, y, "b-", label="Energy", picker=5)
         # Unconverged SCF points get a hollow marker: their energy can sit
         # far off the surface and must not read as a real feature.
@@ -272,15 +312,24 @@ class ScanResultDialog(QDialog):
         self.canvas.axes.grid(True)
 
         # Highlight the frame on display (toggling "Relative" used to move
-        # the marker to point 1 while the viewer stayed on another frame).
+        # the marker to point 1 while the viewer stayed on another frame),
+        # unless the user cleared the selection: a replot must not bring
+        # it back.
+        if getattr(self, "_highlight_cleared", False):
+            self.canvas.draw()
+            return
         idx = getattr(self, "frame_idx", 0) or 0
         self.highlight_point(idx if 0 <= idx < len(self.results) else 0)
 
     def on_unit_changed(self, unit):
         """Replot when energy unit changes"""
         self.plot_data()
-        # Restore highlight if exists
-        if getattr(self, "frame_idx", None) is not None and self.frame_idx >= 0:
+        # Restore highlight if exists (not one the user cleared)
+        if (
+            not getattr(self, "_highlight_cleared", False)
+            and getattr(self, "frame_idx", None) is not None
+            and self.frame_idx >= 0
+        ):
             self.highlight_point(self.frame_idx)
 
         self.canvas.draw()
@@ -357,29 +406,20 @@ class ScanResultDialog(QDialog):
             for idx, (x, y, z) in enumerate(coords):
                 conf.SetAtomPosition(idx, rdGeometry.Point3D(x, y, z))
             mol.AddConformer(conf)
+            bare = Chem.Mol(mol)  # untouched copy for the fallbacks below
 
-            # Establish topology
             mw = self.context.get_main_window() if self.context else None
 
-            # Use same logic as xyz_giffer: prefer main window's estimate_bonds_from_distances
-            iom = getattr(mw, "io_manager", None)
-            if iom and hasattr(iom, "estimate_bonds_from_distances"):
-                try:
-                    iom.estimate_bonds_from_distances(mol)
-                except (RuntimeError, ValueError) as _e:
-                    logger.warning("estimate_bonds_from_distances failed: %s", _e)
-
-            # Also try rdDetermineBonds as a secondary supplement if 0 bonds were found
-            if mol.GetNumBonds() == 0:
-                try:
-                    from rdkit.Chem import rdDetermineBonds
-
-                    rdDetermineBonds.DetermineConnectivity(mol)
-                    rdDetermineBonds.DetermineBondOrders(mol)
-                except (RuntimeError, ValueError) as e:  # RDKit: ValueError subclasses
-                    logger.warning("rdDetermineBonds fallback failed: %s", e)
-
-            self.base_mol = mol.GetMol()
+            # The scanned molecule itself (same atoms in order): keep its
+            # bonds, formal charges and radicals and only move the atoms.
+            # Re-perceiving bare XYZ at charge 0 turned a methyl radical
+            # document into CH3-.
+            current = getattr(self.context, "current_molecule", None)
+            reused = _same_atoms_new_coords(current, bare)
+            if reused is not None:
+                self.base_mol = reused
+            else:
+                self.base_mol = self._perceive_topology(mol, bare, current, mw)
 
             # Set as current molecule in context
             if self.context and getattr(self, "update_structure", True):
@@ -403,6 +443,49 @@ class ScanResultDialog(QDialog):
         # runs while the dialog is built: log, never abort the host (PySide6)
         except Exception:
             logger.exception("Error creating base molecule")
+
+    @staticmethod
+    def _perceive_topology(mol, bare, current, mw):
+        """Bonds for a frame that is not the current molecule, perceived
+        with the current molecule's charge when the atom count matches (as
+        utils.update_molecule_from_xyz does)."""
+        charge = 0
+        try:
+            if current is not None and current.GetNumAtoms() == mol.GetNumAtoms():
+                charge = int(Chem.GetFormalCharge(current))
+        except (AttributeError, RuntimeError, TypeError, ValueError) as _e:
+            logger.warning("Could not read the current molecule's charge: %s", _e)
+
+        # Use same logic as xyz_giffer: prefer main window's estimate_bonds_from_distances
+        iom = getattr(mw, "io_manager", None)
+        if iom and hasattr(iom, "estimate_bonds_from_distances"):
+            try:
+                iom.estimate_bonds_from_distances(mol)
+            except (RuntimeError, ValueError) as _e:
+                logger.warning("estimate_bonds_from_distances failed: %s", _e)
+
+        # Also try rdDetermineBonds as a secondary supplement if 0 bonds were found
+        if mol.GetNumBonds() == 0:
+            try:
+                from rdkit.Chem import rdDetermineBonds
+            except ImportError:
+                return mol.GetMol()
+            try:
+                rdDetermineBonds.DetermineConnectivity(mol)
+                rdDetermineBonds.DetermineBondOrders(mol, charge=charge)
+            # bond orders are optional: whatever RDKit raises, keep a
+            # connectivity-only molecule
+            except Exception as e:  # noqa: BLE001
+                logger.warning("rdDetermineBonds fallback failed: %s", e)
+                # A failed DetermineBondOrders leaves the molecule half
+                # modified: start again from the bare coordinates.
+                mol = Chem.RWMol(bare)
+                try:
+                    rdDetermineBonds.DetermineConnectivity(mol)
+                except Exception as e2:  # noqa: BLE001
+                    logger.warning("Could not determine connectivity: %s", e2)
+                    mol = Chem.RWMol(bare)
+        return mol.GetMol()
 
     def on_pick(self, event):
         if event.artist and hasattr(event, "ind"):
@@ -441,8 +524,9 @@ class ScanResultDialog(QDialog):
         self.slider.blockSignals(True)
         self.slider.setValue(idx)
         self.slider.blockSignals(False)
-        self.lbl_frame.setText(f"Frame: {idx}")
+        self.lbl_frame.setText(self._step_label(idx))
 
+        self._highlight_cleared = False
         self.highlight_point(idx)
         self.update_viewer(idx)
 
@@ -481,6 +565,15 @@ class ScanResultDialog(QDialog):
                         x, y, z = map(float, parts[1:4])
                         conf.SetAtomPosition(i, rdGeometry.Point3D(x, y, z))
 
+                if getattr(self, "_document_on_frame_mol", False):
+                    # "Dynamic Bonds" (or a reload) put a frame molecule in
+                    # the document: hand base_mol back, or the view shows
+                    # this frame while the document keeps the other one.
+                    from .utils import _replace_molecule
+
+                    _replace_molecule(self.context, self.base_mol, False)
+                    self._document_on_frame_mol = False
+
                 # Trigger redraw in main window
                 # The context.current_molecule setter might not trigger redraw if it's the same object
                 # So we might need to call draw_molecule_3d directly if available
@@ -490,11 +583,13 @@ class ScanResultDialog(QDialog):
                 from .utils import update_molecule_from_xyz
 
                 update_molecule_from_xyz(self.context, xyz, mark_modified=False)
+                self._document_on_frame_mol = True
         else:
             # Fallback
             from .utils import update_molecule_from_xyz
 
             update_molecule_from_xyz(self.context, xyz, mark_modified=False)
+            self._document_on_frame_mol = True
 
     def on_slider_change(self, val):
         self.set_frame(val)
@@ -539,11 +634,24 @@ class ScanResultDialog(QDialog):
                 self, "Save CSV", default_path, "CSV Files (*.csv);;All Files (*)"
             )
             if path:
-                keys = self.results[0].keys()
+                keys = list(self.results[0].keys())
+                # The energy column is absolute Hartree: say so, and add the
+                # energy as plotted (relative and/or another unit) next to it.
+                header = ["energy (Hartree)" if k == "energy" else k for k in keys]
+                unit, is_rel = self._energy_settings()
+                unit = unit if unit in _UNIT_FACTORS else "Hartree"
+                shown = is_rel or unit != "Hartree"
+                if shown:
+                    prefix = "relative energy" if is_rel else "energy"
+                    header.append(f"{prefix} ({unit})")
                 with open(path, "w", newline="", encoding="utf-8") as f:
-                    writer = csv.DictWriter(f, fieldnames=keys)
-                    writer.writeheader()
-                    writer.writerows(self.results)
+                    writer = csv.writer(f)
+                    writer.writerow(header)
+                    for r in self.results:
+                        row = [r.get(k, "") for k in keys]
+                        if shown:
+                            row.append(self._to_display(r["energy"]))
+                        writer.writerow(row)
                 QMessageBox.information(self, "Saved", f"Results saved to:\n{path}")
         except (OSError, ValueError, csv.Error) as e:
             QMessageBox.critical(self, "Error", f"Failed to save CSV: {e}")
@@ -554,6 +662,8 @@ class ScanResultDialog(QDialog):
     def clear_selection(self):
         """Remove highlight marker and line from the graph"""
         self._remove_highlight()
+        # stays cleared through Units / Relative replots until a frame is picked
+        self._highlight_cleared = True
 
         self.canvas.draw()
 

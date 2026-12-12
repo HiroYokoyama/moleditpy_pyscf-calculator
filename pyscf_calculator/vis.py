@@ -89,6 +89,7 @@ def parse_cube_data(filename):
     # DSET_IDS block (count + that many ids, possibly wrapped) sits *after*
     # the atom lines -- skipping a line before them consumed the first atom.
     n_datasets = int(tokens[4]) if len(tokens) > 4 else 1
+    identifiers = []
     if n_atoms_raw < 0 and current_line < len(lines):
         try:
             parts = lines[current_line].split()
@@ -157,7 +158,22 @@ def parse_cube_data(filename):
         "dims": (nx, ny, nz),
         "data_flat": data_values,
         "is_angstrom_header": is_angstrom_header,
+        # Only the first data set is kept (above); callers report which.
+        "n_datasets": n_datasets,
+        "dataset_ids": identifiers,
     }
+
+
+def dataset_note(meta, filename=None):
+    """A line saying which data set of a multi-data-set cube is shown,
+    or None for an ordinary single-data-set cube."""
+    n_datasets = meta.get("n_datasets", 1) if meta else 1
+    if n_datasets <= 1:
+        return None
+    ids = meta.get("dataset_ids") or []
+    name = os.path.basename(filename) if filename else "cube"
+    which = f"dataset id {ids[0]}" if ids else "the first dataset"
+    return f"{name} holds {n_datasets} datasets; showing {which} (1 of {n_datasets})."
 
 
 def build_grid_from_meta(meta):
@@ -241,15 +257,26 @@ class CubeVisualizer(_Visualizer):
         self.current_grid = None
         self.actors = {}  # Store actors by key
         self.data_max = 1.0
+        # Why the last load failed / what it chose to show, for the UI log.
+        self.last_error = None
+        self.load_note = None
+        self.dataset_ids = []
 
     def load_file(self, filename):
         self.current_grid = None
+        self.last_error = self.load_note = None
+        self.dataset_ids = []
         try:
             meta = parse_cube_data(filename)
             self.current_grid = build_grid_from_meta(meta)
         except _CUBE_ERRORS as e:
             logger.warning("Error loading cube: %s", e)
+            self.last_error = str(e) or type(e).__name__
             return False
+        self.dataset_ids = list(meta.get("dataset_ids") or [])
+        self.load_note = dataset_note(meta, filename)
+        if self.load_note:
+            logger.info("%s", self.load_note)
         flat_data = self.current_grid.point_data["values"]
         self.data_max = float(np.max(np.abs(flat_data))) if len(flat_data) else 1.0
         return True
@@ -311,15 +338,32 @@ class MappedVisualizer(_Visualizer):
         self.actor = None
         self.data_surf_max = 1.0
         self.data_prop_range = (-0.1, 0.1)
+        # Why the last load / range / draw failed, and what a multi-data-set
+        # cube shows, for the UI log (otherwise only in the Python log).
+        self.last_error = None
+        self.load_note = None
 
     def load_files(self, surf_file, prop_file):
         self.grid_surf = self.grid_prop = None
+        self.last_error = self.load_note = None
         try:
-            grid_surf = build_grid_from_meta(parse_cube_data(surf_file))
-            grid_prop = build_grid_from_meta(parse_cube_data(prop_file))
+            meta_surf = parse_cube_data(surf_file)
+            meta_prop = parse_cube_data(prop_file)
+            grid_surf = build_grid_from_meta(meta_surf)
+            grid_prop = build_grid_from_meta(meta_prop)
         except _CUBE_ERRORS as e:
             logger.warning("Error loading mapped cubes: %s", e)
+            self.last_error = str(e) or type(e).__name__
             return False
+        notes = [
+            n
+            for n in (
+                dataset_note(meta_surf, surf_file),
+                dataset_note(meta_prop, prop_file),
+            )
+            if n
+        ]
+        self.load_note = " ".join(notes) or None
         self.grid_surf, self.grid_prop = grid_surf, grid_prop
         flat_s = self.grid_surf.point_data["values"]
         if len(flat_s) > 0:
@@ -354,37 +398,51 @@ class MappedVisualizer(_Visualizer):
             mapped = self._sampled_surface(iso_val)
         except (ValueError, RuntimeError, TypeError) as exc:
             logger.warning("mapped range unavailable: %s", exc)
+            self.last_error = str(exc) or type(exc).__name__
             return (-0.1, 0.1)
         mvals = None if mapped is None else mapped.point_data.get("values")
         if mvals is None or len(mvals) == 0:
             return (-0.1, 0.1)
         return (float(mvals.min()), float(mvals.max()))
 
-    def update_mesh(self, iso_val, opacity, cmap="jet", clim=None):
+    def update_mesh(self, iso_val, opacity, cmap="jet", clim=None, title="ESP (a.u.)"):
+        """Draw the mapped surface. False when it could not be drawn (the
+        reason is in last_error); True otherwise, also for no surface."""
         if not self.grid_surf or not self.grid_prop:
-            return
+            return False
         self.clear_actors()
         plotter = self.plotter
         if plotter is None:
-            return
+            return True
+        raw = self.data_prop_range if clim is None else clim
+        # VTK falls back to the data range for a reversed (min > max) range.
+        lo, hi = sorted((float(raw[0]), float(raw[1])))
+        if hi - lo < 1e-12:
+            lo, hi = lo - 1e-6, hi + 1e-6
+        clim = [lo, hi] if isinstance(raw, list) else (lo, hi)
         # Driven by the ESP mapping controls (Qt slots): log, never raise.
         try:
             mapped = self._sampled_surface(iso_val)
             if mapped is None:
-                return
+                return True
             self.actor = plotter.add_mesh(
                 mapped,
                 scalars="values",
                 cmap=cmap,
-                clim=self.data_prop_range if clim is None else clim,
+                clim=clim,
                 smooth_shading=True,
                 opacity=opacity,
                 name="pyscf_mapped",
                 reset_camera=False,
+                scalar_bar_args={"title": title},
             )
             plotter.render()
-        except Exception:
+        except Exception as exc:
             logger.exception("mapped surface update failed")
+            self.last_error = str(exc) or type(exc).__name__
+            return False
+        self.last_error = None
+        return True
 
     def clear_actors(self):
         plotter = self.plotter

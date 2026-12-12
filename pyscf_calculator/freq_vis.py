@@ -108,16 +108,29 @@ class FreqVisualizer(QWidget):
         if not np.isfinite(self.freqs).all():
             raise ValueError("Vibrational frequencies must be finite numbers.")
         if self.freqs:
-            expected = (len(self.freqs), len(self.base_coords), 3)
-            if self.modes.shape != expected or not np.isfinite(self.modes).all():
+            shape = self.modes.shape
+            if (
+                self.modes.ndim != 3
+                or shape[0] != len(self.freqs)
+                or shape[2] != 3
+                or not np.isfinite(self.modes).all()
+            ):
                 raise ValueError(
                     "Vibrational modes must match the frequencies and molecule, with finite 3D vectors."
                 )
+        # The modes belong to the job's atoms: if the editor holds other
+        # atoms (count or order), animating them would move the wrong atoms.
+        self.mismatch_note = self._atom_mismatch_note(job_symbols)
+        self.can_animate = self.mismatch_note is None
         # The geometry the modes were computed at: the animation runs there
         # (overlaid on the editor's frame), not on whatever the editor holds.
-        self.rest_coords, self.geometry_note = self._job_geometry(
-            job_coords, job_symbols
-        )
+        if self.can_animate:
+            self.rest_coords, self.geometry_note = self._job_geometry(
+                job_coords, job_symbols
+            )
+        else:
+            self.rest_coords = np.asarray(self.base_coords, dtype=float).copy()
+            self.geometry_note = None
         self.modes = normalize_modes(self.modes)
 
         self.timer = QTimer(self)
@@ -152,6 +165,29 @@ class FreqVisualizer(QWidget):
             return True
         return [str(s).capitalize() for s in job_symbols] == mine
 
+    def _atom_mismatch_note(self, job_symbols):
+        """Note explaining why the modes cannot be animated on the editor
+        molecule (different atom count or element order), or None."""
+        n_editor = len(self.base_coords)
+        n_job = None
+        if self.freqs and self.modes.ndim == 3:
+            n_job = self.modes.shape[1]
+        elif job_symbols is not None:
+            n_job = len(job_symbols)
+        if n_job is not None and n_job != n_editor:
+            return (
+                f"The molecule in the editor has {n_editor} atoms but the "
+                f"calculation had {n_job}; the vibrational modes cannot be "
+                "animated on it. Load the calculated structure to view them."
+            )
+        if not self._job_symbols_match(job_symbols):
+            return (
+                "The atoms in the editor are not the calculated ones (different "
+                "elements or atom order); the vibrational modes cannot be "
+                "animated on it. Load the calculated structure to view them."
+            )
+        return None
+
     def _job_geometry(self, job_coords, job_symbols):
         """(rest coordinates for the animation, note or None). The job's
         geometry is overlaid on the editor's frame and the modes rotated
@@ -184,10 +220,11 @@ class FreqVisualizer(QWidget):
     def init_ui(self):
         layout = QVBoxLayout(self)
 
-        if self.geometry_note:
-            note = QLabel(self.geometry_note)
-            note.setWordWrap(True)
-            layout.addWidget(note)
+        for text in (self.mismatch_note, self.geometry_note):
+            if text:
+                note = QLabel(text)
+                note.setWordWrap(True)
+                layout.addWidget(note)
 
         # List
         layout.addWidget(QLabel("Vibrational Modes:"))
@@ -280,6 +317,10 @@ class FreqVisualizer(QWidget):
         self.btn_gif.setEnabled(HAS_PIL)
         c_layout.addWidget(self.btn_gif)
 
+        if not self.can_animate:
+            ctrl_group.setEnabled(False)
+            ctrl_group.setToolTip(self.mismatch_note)
+
         layout.addWidget(ctrl_group)
         self.setLayout(layout)
 
@@ -287,6 +328,19 @@ class FreqVisualizer(QWidget):
         self.update_list_and_spectrum()
 
     def update_list_and_spectrum(self):
+        # Rebuilding the rows must not drop the selected mode (nor stop the
+        # animation or orphan its arrows), so it is put back silently.
+        current = self.list_freq.currentItem()
+        row = self.list_freq.indexOfTopLevelItem(current) if current else -1
+        blocked = self.list_freq.blockSignals(True)
+        try:
+            self._fill_list()
+            if isinstance(row, int) and 0 <= row < len(self.freqs):
+                self.list_freq.setCurrentItem(self.list_freq.topLevelItem(row))
+        finally:
+            self.list_freq.blockSignals(blocked)
+
+    def _fill_list(self):
         self.list_freq.clear()
         sf = self.spin_freq_scale.value()
 
@@ -309,7 +363,7 @@ class FreqVisualizer(QWidget):
         self.update_vectors()
 
     def on_freq_selected(self, current, previous):
-        if not current:
+        if not current or not self.can_animate:
             return  # select_none handles reset
 
         self._cached_anim_idx = self.list_freq.indexOfTopLevelItem(current)
@@ -345,7 +399,7 @@ class FreqVisualizer(QWidget):
             self.reset_geometry()  # Reset to rest
             QApplication.processEvents()
         else:
-            if not self.list_freq.currentItem():
+            if not self.can_animate or not self.list_freq.currentItem():
                 return
             interval = max(1, int(1000 / self.spin_fps.value()))
             self.timer.start(interval)
@@ -410,7 +464,7 @@ class FreqVisualizer(QWidget):
             except (AttributeError, RuntimeError) as _e:
                 logger.warning("cleanup skipped: %s", _e)
 
-        if not self.chk_vectors.isChecked():
+        if not self.can_animate or not self.chk_vectors.isChecked():
             try:
                 if (
                     hasattr(self.mw, "view_3d_manager")
@@ -465,7 +519,7 @@ class FreqVisualizer(QWidget):
             logger.warning("cleanup skipped: %s", _e)
 
     def animate_frame(self):
-        if not self.is_playing:
+        if not self.is_playing or not self.can_animate:
             return
         if getattr(self, "_animating", False):
             return  # skip if previous draw still processing events
@@ -504,7 +558,7 @@ class FreqVisualizer(QWidget):
             self._animating = False
 
     def save_as_gif(self):
-        if not self.mol:
+        if not self.mol or not self.can_animate:
             return
 
         was_playing = self.is_playing
@@ -658,6 +712,9 @@ class FreqVisualizer(QWidget):
             if getattr(self, "timer", None) is not None and self.timer.isActive():
                 self.timer.stop()
             self.is_playing = False
+            btn_play = getattr(self, "btn_play", None)
+            if btn_play is not None:
+                btn_play.setText("Play")
             # Restore model coordinates without adding vectors or rendering
             # into a window that may be in the middle of teardown.
             self.mol.GetConformer().SetPositions(self.base_coords)
@@ -675,9 +732,59 @@ class FreqVisualizer(QWidget):
         except (AttributeError, RuntimeError) as _e:
             logger.warning("cleanup skipped: %s", _e)
 
+    def _can_redraw(self):
+        """True when the editor can safely be redrawn: the app is not
+        shutting down, the main window is still shown, its render window is
+        alive and the editor still holds this molecule."""
+        if QApplication.closingDown():
+            return False
+        if hasattr(self.mw, "isVisible") and not self.mw.isVisible():
+            return False
+        v3d = getattr(self.mw, "view_3d_manager", None)
+        plotter = getattr(v3d, "plotter", None)
+        if plotter is not None:
+            if getattr(plotter, "_closed", False):
+                return False
+            if getattr(plotter, "render_window", True) is None:
+                return False
+        if self.context is not None:
+            current = getattr(self.context, "current_molecule", self.mol)
+            if current is not self.mol:
+                return False
+        return True
+
     def hideEvent(self, event):
         self.cleanup()
+        # cleanup() restores the coordinates but cannot render; show the
+        # restored structure instead of leaving a displaced frame on screen.
+        try:
+            if self._can_redraw():
+                if self.context:
+                    self.context.draw_molecule_3d(self.mol)
+                elif hasattr(self.mw, "view_3d_manager") and hasattr(
+                    self.mw.view_3d_manager, "draw_molecule_3d"
+                ):
+                    self.mw.view_3d_manager.draw_molecule_3d(self.mol)
+        except Exception as _e:  # noqa: BLE001 -- Qt event handler: an escaping exception aborts the host app (PySide6)
+            logger.warning("redraw after hiding skipped: %s", _e)
         super().hideEvent(event)
+
+
+# Spectrum grid: spacing at most FWHM / _GRID_PER_FWHM so that every band's
+# drawn height is its intensity whatever the grid placement, capped in size.
+_GRID_PER_FWHM = 5.0
+_MIN_GRID_POINTS = 1000
+_MAX_GRID_POINTS = 100001
+
+
+def _default_max_wavenumber(freqs):
+    """Default upper end of the spectrum: about 1.1x the highest frequency,
+    rounded up to 100 cm-1, and never below 4000 cm-1."""
+    vals = np.asarray(freqs, dtype=float).ravel()
+    vals = vals[np.isfinite(vals)]
+    if vals.size == 0 or vals.max() <= 0:
+        return 4000.0
+    return float(max(4000.0, np.ceil(1.1 * vals.max() / 100.0) * 100.0))
 
 
 class SpectrumDialog(QDialog):
@@ -709,8 +816,9 @@ class SpectrumDialog(QDialog):
         # Range
         ctrl_layout.addWidget(QLabel("Max Wavenumber:"))
         self.spin_max_wn = QDoubleSpinBox()
-        self.spin_max_wn.setRange(100.0, 10000.0)
-        self.spin_max_wn.setValue(4000.0)
+        default_max_wn = _default_max_wavenumber(self.freqs)
+        self.spin_max_wn.setRange(100.0, max(10000.0, default_max_wn))
+        self.spin_max_wn.setValue(default_max_wn)
         self.spin_max_wn.setSingleStep(100.0)
         self.spin_max_wn.valueChanged.connect(self.update_plot)
         ctrl_layout.addWidget(self.spin_max_wn)
@@ -769,8 +877,15 @@ class SpectrumWidget(QWidget):
         if len(self.freqs) == 0:
             return
 
-        # Create X grid
-        self.curve_x = np.linspace(0, self.max_wn, 1000)
+        # Create X grid, fine enough for the broadening (see _GRID_PER_FWHM)
+        n_points = _MIN_GRID_POINTS
+        if self.width_val > 0:
+            n_points = max(
+                n_points,
+                int(np.ceil(self.max_wn * _GRID_PER_FWHM / self.width_val)) + 1,
+            )
+        n_points = min(n_points, _MAX_GRID_POINTS)
+        self.curve_x = np.linspace(0, self.max_wn, n_points)
         self.curve_y = np.zeros_like(self.curve_x)
 
         sigma = self.width_val  # FWHM-like parameter
@@ -790,6 +905,17 @@ class SpectrumWidget(QWidget):
             for f, i in zip(self.freqs, self.intensities):
                 self.curve_y += i * (gamma**2 / ((self.curve_x - f) ** 2 + gamma**2))
 
+    def y_scale(self):
+        """Intensity drawn at the top of the plot: the larger of the curve
+        maximum and the tallest stick in range, so neither leaves the plot."""
+        max_y = float(np.max(self.curve_y)) if len(self.curve_y) > 0 else 0.0
+        for f, i in zip(self.freqs, self.intensities):
+            if 0 <= f <= self.max_wn and np.isfinite(i):
+                max_y = max(max_y, float(i))
+        if not np.isfinite(max_y) or max_y <= 0:
+            max_y = 1.0
+        return max_y
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -808,9 +934,7 @@ class SpectrumWidget(QWidget):
         f_range = max_f - min_f
 
         # Max Y
-        max_y = np.max(self.curve_y) if len(self.curve_y) > 0 else 1.0
-        if max_y == 0:
-            max_y = 1.0
+        max_y = self.y_scale()
 
         # Draw Background
         painter.fillRect(0, 0, w, h, QColor("white"))
@@ -846,31 +970,27 @@ class SpectrumWidget(QWidget):
         # Plot Curve
         if len(self.curve_x) > 0:
             painter.setPen(QPen(QColor("blue"), 2))
-            path_pts = []
-
-            for i, val in enumerate(self.curve_x):
-                # Clamp
-                if val < 0 or val > max_f:
-                    continue
-
-                # X Map
-                x_px = ml + (max_f - val) / f_range * plot_w
-
-                # Y Map
-                # Invert Y if requested (Transmittance style: 0 at top, 1 at bottom? Or just flip?)
-                # Standard Spectrum: 0 at Bottom (h-mb).
-                # If "Invert Intensity": 0 at Top (mt)? Or plot goes DOWN?
-                # Usually Inverted Intensity means peaks point Down (like Transmittance).
-                # 0 intensity = Top line (100% T). Max intensity = Bottom.
-
-                y_norm = self.curve_y[i] / max_y
-
-                if self.invert_y:
-                    y_px = mt + y_norm * plot_h
-                else:
-                    y_px = (h - mb) - y_norm * plot_h
-
-                path_pts.append(QPointF(x_px, y_px))
+            # Y Map: with "Invert Intensity" peaks point down from the top
+            # line (transmittance style); otherwise up from the baseline.
+            cx = np.asarray(self.curve_x, dtype=float)
+            cy = np.asarray(self.curve_y, dtype=float)
+            keep = (cx >= 0) & (cx <= max_f)
+            x_px = ml + (max_f - cx[keep]) / f_range * plot_w
+            y_norm = cy[keep] / max_y
+            if self.invert_y:
+                y_px = mt + y_norm * plot_h
+            else:
+                y_px = (h - mb) - y_norm * plot_h
+            if plot_w > 0 and x_px.size > 4 * plot_w:
+                # A fine grid (narrow broadening) has many points per pixel
+                # column: draw each column's min..max, which keeps every peak.
+                col = np.floor(x_px).astype(int)
+                starts = np.flatnonzero(np.r_[True, col[1:] != col[:-1]])
+                lo = np.minimum.reduceat(y_px, starts)
+                hi = np.maximum.reduceat(y_px, starts)
+                x_px = np.repeat(x_px[starts], 2)
+                y_px = np.column_stack([lo, hi]).ravel()
+            path_pts = [QPointF(x, y) for x, y in zip(x_px.tolist(), y_px.tolist())]
 
             if path_pts:
                 painter.drawPolyline(path_pts)

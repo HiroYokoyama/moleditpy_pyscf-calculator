@@ -161,9 +161,12 @@ class TestFreqVisualizerNormalization(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "match"):
             _make_freq_viz([100.0, 200.0], modes=[np.zeros((2, 3))])
 
-    def test_mode_for_different_molecule_is_rejected(self):
-        with self.assertRaisesRegex(ValueError, "match"):
-            _make_freq_viz([100.0], modes=[np.zeros((3, 3))])
+    def test_mode_for_different_molecule_is_not_animated(self):
+        # A job for another molecule must not raise (the visualizer would be
+        # missing) nor be animated on the wrong atoms: it is refused, with a note.
+        fv = _make_freq_viz([100.0], modes=[np.zeros((3, 3))])
+        self.assertFalse(fv.can_animate)
+        self.assertIn("3", fv.mismatch_note)
 
     def test_nonfinite_mode_is_rejected(self):
         mode = np.zeros((2, 3))
@@ -267,8 +270,8 @@ class TestSpectrumWidgetInit(unittest.TestCase):
     def test_constructor_runs_recalc(self):
         """After __init__, curve_x/y must be populated (recalc was called)."""
         w = SpectrumWidget([1000.0], [1.0])
-        self.assertEqual(len(w.curve_x), 1000)
-        self.assertEqual(len(w.curve_y), 1000)
+        self.assertGreaterEqual(len(w.curve_x), 1000)
+        self.assertEqual(len(w.curve_y), len(w.curve_x))
 
 
 # ===========================================================================
