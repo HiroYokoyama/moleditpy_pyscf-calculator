@@ -288,13 +288,13 @@ def ir_intensities(dip_deriv, norm_mode):
 _CUBE_MARGIN_BOHR = 5.0
 _CUBE_SPACING_BOHR = 0.125
 _CUBE_MIN_POINTS = 80
-_CUBE_MAX_POINTS = 120
+_CUBE_MAX_POINTS = 100
 
 
 def cube_grid(mol):
     """cubegen keyword arguments: a 5 Bohr margin (3 Bohr cut diffuse
     orbitals and the density tail at the box faces) and about 0.125 Bohr
-    spacing (coarser grids lose the core density), clamped to 80-120 points
+    spacing (coarser grids lose the core density), clamped to 80-100 points
     per axis so small molecules are not coarse and large ones stay
     affordable. The same grid for every cube of
     one molecule, so ESP can be mapped onto the density."""
