@@ -113,9 +113,25 @@ def test_uks_near_zero_roots_are_explained(run_job):
     assert "ground state is unstable (a lower-energy" not in res.log
 
 
-def test_failed_tddft_is_reported_and_ground_state_kept(run_job):
-    # ROHF -> TDHF on a degenerate OH reference fails inside PySCF
-    # (deterministic with one thread)
+def test_failed_tddft_is_reported_and_ground_state_kept(run_job, monkeypatch):
+    # ROHF -> TDHF on a degenerate OH reference fails inside PySCF on some
+    # machines (LinAlgError) and not on others, so make the failure certain:
+    # the real TDHF object is built, then its solver raises the same error.
+    import numpy as np
+    from pyscf import tdscf
+
+    real_tdhf = tdscf.TDHF
+
+    def failing_tdhf(mf):
+        td = real_tdhf(mf)
+
+        def kernel(*args, **kwargs):
+            raise np.linalg.LinAlgError("Eigenvalues did not converge")
+
+        td.kernel = kernel
+        return td
+
+    monkeypatch.setattr(tdscf, "TDHF", failing_tdhf)
     res = run_job(XYZ_OH, method="ROHF", spin=2, job_type="TDDFT", nstates=3, threads=1)
     assert "TDDFT calculation failed" in res.log
     assert any("TDDFT calculation failed" in e for e in res.errors)
