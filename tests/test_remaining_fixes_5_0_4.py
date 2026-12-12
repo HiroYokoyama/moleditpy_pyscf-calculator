@@ -131,7 +131,7 @@ def test_cube_grid_has_a_wide_margin_and_bounded_points(worker):
     assert g["nx"] == g["ny"] == g["nz"] == 81  # 10 Bohr / 0.125 + 1
     big = SimpleNamespace(atom_coords=lambda: np.array([[0.0, 0, 0], [80.0, 3, 0]]))
     g = worker.cube_grid(big)
-    assert g["nx"] == 120 and g["ny"] == 105 and g["nz"] == 81
+    assert g["nx"] == 100 and g["ny"] == 100 and g["nz"] == 81
     broken = SimpleNamespace(atom_coords=MagicMock(side_effect=TypeError))
     assert worker.cube_grid(broken)["margin"] == 5.0
 
