@@ -34,12 +34,16 @@ logger = logging.getLogger(__name__)
 # Local Imports
 try:
     from .scan_dialog import ScanDialog
-    from .utils import rdkit_to_xyz
+    from .utils import rdkit_to_xyz, scan_signature_matches
     from .worker import PySCFWorker
 except ImportError:
     PySCFWorker = None
     ScanDialog = None
     rdkit_to_xyz = None
+
+    def scan_signature_matches(params, mol):
+        signature = params.get("molecule_signature")
+        return signature is None or signature == Chem.MolToSmiles(mol)
 
 
 class CalcTab(QWidget):
@@ -277,7 +281,13 @@ class CalcTab(QWidget):
 
         form_layout.addRow("", self.btn_auto_detect)
 
-        if self.context and self.context.current_molecule:
+        # Only for a fresh dialog: restored project settings hold the user's
+        # charge / multiplicity (radical cation, high spin, broken-symmetry
+        # UHF), which a delayed auto-detect used to overwrite on every open.
+        restored = isinstance(self.settings, dict) and (
+            "charge" in self.settings or "spin" in self.settings
+        )
+        if self.context and self.context.current_molecule and not restored:
             QTimer.singleShot(100, self.auto_detect_charge_spin)
 
         # Threads
@@ -647,11 +657,13 @@ class CalcTab(QWidget):
                 final_out_dir = os.path.join(os.path.expanduser("~"), raw_out_dir)
 
         job_type = self.job_type_combo.currentText()
-        if "Scan" in job_type and getattr(self, "scan_params", None):
-            signature = self.scan_params.get("molecule_signature")
-            if signature is not None and signature != Chem.MolToSmiles(self.context.current_molecule):
-                self.scan_params = None
-                self.log("The molecule has changed; reconfigure the scan atom selection.")
+        if (
+            "Scan" in job_type
+            and getattr(self, "scan_params", None)
+            and not scan_signature_matches(self.scan_params, self.context.current_molecule)
+        ):
+            self.scan_params = None
+            self.log("The molecule has changed; reconfigure the scan atom selection.")
         if "Scan" in job_type and not getattr(self, "scan_params", None):
             reply = QMessageBox.question(
                 self,
@@ -665,6 +677,9 @@ class CalcTab(QWidget):
             self.configure_scan()
             if not self.scan_params:
                 return
+
+        if not self._confirm_charge(self.context.current_molecule):
+            return
 
         config = {
             "job_type": job_type,
@@ -697,6 +712,21 @@ class CalcTab(QWidget):
             self.log(f"Error creating output directory: {e}")
             return
 
+        # Before any button is disabled: a molecule without 3D coordinates
+        # used to raise later and leave Run disabled for good.
+        try:
+            xyz_str = (
+                rdkit_to_xyz(self.context.current_molecule)
+                if rdkit_to_xyz is not None
+                else ""
+            )
+        except (ValueError, RuntimeError) as exc:
+            self.log(f"Error: the molecule has no 3D coordinates ({exc}).")
+            QMessageBox.warning(
+                self, "No 3D Structure", "Generate 3D coordinates for the molecule first."
+            )
+            return
+
         self.parent_dialog.btn_load_geom.setEnabled(False)
         self.parent_dialog.optimized_xyz = None
 
@@ -710,8 +740,6 @@ class CalcTab(QWidget):
         self.log_text.clear()
         self.log("Starting PySCF Calculation...\n---------------------------------")
 
-        xyz_str = rdkit_to_xyz(self.context.current_molecule)
-
         self.worker = PySCFWorker(xyz_str, config)
         connect_queued(self.worker.log_signal, self.log_append, self, (str,), cleanup=(self.worker.finished,))
         connect_queued(self.worker.finished_signal, self.on_finished, self, cleanup=(self.worker.finished,))
@@ -720,6 +748,33 @@ class CalcTab(QWidget):
         connect_queued(self.worker.finished, self._on_worker_stopped, self, cleanup=(self.worker.finished,))
 
         self.worker.start()
+
+    def _confirm_charge(self, mol):
+        """False when the user declines to run with a charge that differs from
+        the structure's formal charges (e.g. the molecule was edited after
+        the dialog set its charge)."""
+        try:
+            formal = Chem.GetFormalCharge(mol)
+            charge = int(self.charge_input.currentText())
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            return True
+        if not isinstance(formal, int) or formal == charge:
+            return True
+        reply = QMessageBox.question(
+            self,
+            "Check Charge",
+            f"Charge is set to {charge:+d}, but the formal charges in the "
+            f"structure add up to {formal:+d}.\n\n"
+            f"Run with Charge = {charge:+d}?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            return True
+        self.log(
+            f"Not started: charge {charge:+d} differs from the structure's "
+            f"formal charge {formal:+d}. Use Auto Detect or set the charge."
+        )
+        return False
 
     def stop_calculation(self):
         if getattr(self, "worker", None) is None or not self.worker.isRunning():

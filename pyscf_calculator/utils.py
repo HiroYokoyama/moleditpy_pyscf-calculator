@@ -29,6 +29,70 @@ def validate_scan_params(params, natm):
             raise ValueError("Bond angles must be between 0 and 180 degrees.")
 
 
+def atom_order_signature(mol):
+    """Element sequence plus numbered bond list: it changes when the atoms
+    are renumbered, which canonical SMILES (order-independent) does not, so
+    a scan's stored atom indices can be checked against it."""
+    elems = ",".join(str(a.GetAtomicNum()) for a in mol.GetAtoms())
+    bonds = sorted(
+        tuple(sorted((b.GetBeginAtomIdx(), b.GetEndAtomIdx()))) for b in mol.GetBonds()
+    )
+    return elems + "|" + ";".join(f"{i}-{j}" for i, j in bonds)
+
+
+def scan_signature_matches(params, mol):
+    """False when the scan was configured on a different molecule or atom
+    numbering. Older settings carry only the SMILES signature."""
+    smiles = params.get("molecule_signature")
+    if smiles is not None and smiles != Chem.MolToSmiles(mol):
+        return False
+    order = params.get("atom_signature")
+    return order is None or order == atom_order_signature(mol)
+
+
+def _with_new_coordinates(old_mol, new_mol):
+    """old_mol (bonds, charges, radicals, isotopes kept) with new_mol's
+    coordinates, or None when the two do not have the same atoms in order
+    or the new geometry's connectivity differs from old_mol's bonds."""
+    try:
+        if old_mol is None or old_mol.GetNumAtoms() != new_mol.GetNumAtoms():
+            return None
+        if any(
+            a.GetAtomicNum() != b.GetAtomicNum()
+            for a, b in zip(old_mol.GetAtoms(), new_mol.GetAtoms())
+        ):
+            return None
+        from rdkit.Chem import rdDetermineBonds
+
+        conn = Chem.Mol(new_mol)
+        rdDetermineBonds.DetermineConnectivity(conn)
+
+        def _pairs(m):
+            return sorted(
+                tuple(sorted((b.GetBeginAtomIdx(), b.GetEndAtomIdx())))
+                for b in m.GetBonds()
+            )
+
+        if _pairs(conn) != _pairs(old_mol):
+            return None
+        new_conf = new_mol.GetConformer()
+        mol = Chem.Mol(old_mol)
+        if mol.GetNumConformers():
+            conf = mol.GetConformer()
+        else:
+            conf = Chem.Conformer(mol.GetNumAtoms())
+            conf.Set3D(True)
+            mol.AddConformer(conf, assignId=True)
+            conf = mol.GetConformer()
+        for i in range(mol.GetNumAtoms()):
+            conf.SetAtomPosition(i, new_conf.GetAtomPosition(i))
+        conf.Set3D(True)
+        return mol
+    except (AttributeError, ImportError, RuntimeError, TypeError, ValueError) as exc:
+        logger.warning("Could not reuse the current molecule's bonds: %s", exc)
+        return None
+
+
 def get_unique_path(path):
     """
     Returns a unique path (file or directory). If path exists, returns path_1, path_2, etc.
@@ -130,6 +194,14 @@ def mol_from_xyz_block(xyz_text):
     return mol.GetMol()
 
 
+def _read_structure(xyz_content):
+    """RDKit molecule from PDB or XYZ text (no bonds for XYZ), or None."""
+    if "ATOM" in xyz_content:
+        return Chem.MolFromPDBBlock(xyz_content)
+    # Standard XYZ block or bare atom lines
+    return mol_from_xyz_block(xyz_content)
+
+
 def update_molecule_from_xyz(context, xyz_content, mark_modified=True):
     """
     Update the current molecule in context with new coordinates from XYZ content.
@@ -144,12 +216,15 @@ def update_molecule_from_xyz(context, xyz_content, mark_modified=True):
     # PySCF might return PDB format from 'to_pdb()'.
 
     # If xyz_content looks like PDB:
-    new_mol = None
-    if "ATOM" in xyz_content:
-        new_mol = Chem.MolFromPDBBlock(xyz_content)
-    else:
-        # Standard XYZ block or bare atom lines
-        new_mol = mol_from_xyz_block(xyz_content)
+    new_mol = _read_structure(xyz_content)
+
+    # Same atoms in the same order (an optimized or scanned geometry of the
+    # current molecule): move them and keep its bonds, formal charges and
+    # radicals. Re-perceiving from XYZ turned the methyl radical into CH3-.
+    reused = _with_new_coordinates(getattr(context, "current_molecule", None), new_mol) if new_mol else None
+    if reused is not None:
+        _replace_molecule(context, reused, mark_modified)
+        return
 
     if new_mol:
         # The XYZ carries no charge; take it from the molecule being replaced
@@ -172,40 +247,55 @@ def update_molecule_from_xyz(context, xyz_content, mark_modified=True):
         except ImportError:
             # Fallback for older RDKit?
             pass
-        # bond orders are optional: whatever RDKit raises, keep the
+        # bond orders are optional: whatever RDKit raises, keep a
         # connectivity-only molecule
         except Exception as e:  # noqa: BLE001
             logger.warning("Could not determine bonds: %s", e)
-
-        # Preserve Dirty State if requested NOT to mark modified
-        mw = context.get_main_window()
-        was_dirty = False
-        should_suppress = not mark_modified
-
-        if should_suppress:
-            sm = getattr(mw, "state_manager", None)
-            if sm:
+            # A failed DetermineBondOrders leaves the molecule half-modified
+            # (NO2 came back as [O-][N-][O-]): start again from the bare
+            # coordinates and add connectivity only.
+            fresh = _read_structure(xyz_content)
+            if fresh is not None and fresh is not new_mol:
                 try:
-                    was_dirty = getattr(sm, "has_unsaved_changes", False)
-                except (AttributeError, RuntimeError, TypeError) as _e:
-                    logger.warning(
-                        "Failed to check dirty state in StateManager: %s", _e
-                    )
+                    rdDetermineBonds.DetermineConnectivity(fresh)
+                except Exception as e2:  # noqa: BLE001
+                    logger.warning("Could not determine connectivity: %s", e2)
+                new_mol = fresh
 
-        context.current_molecule = new_mol
-        if mark_modified:
-            context.mark_project_modified()
+        _replace_molecule(context, new_mol, mark_modified)
 
-        # Restore Dirty State
-        if should_suppress:
-            sm = getattr(mw, "state_manager", None)
-            if sm:
-                try:
-                    if hasattr(sm, "has_unsaved_changes"):
-                        sm.has_unsaved_changes = was_dirty
-                    if hasattr(sm, "update_window_title"):
-                        sm.update_window_title()
-                except (AttributeError, RuntimeError, TypeError) as _e:
-                    logger.warning(
-                        "Failed to restore dirty state in StateManager: %s", _e
-                    )
+
+def _replace_molecule(context, new_mol, mark_modified):
+    """Set the host's molecule, keeping its dirty flag when asked."""
+    # Preserve Dirty State if requested NOT to mark modified
+    mw = context.get_main_window()
+    was_dirty = False
+    should_suppress = not mark_modified
+
+    if should_suppress:
+        sm = getattr(mw, "state_manager", None)
+        if sm:
+            try:
+                was_dirty = getattr(sm, "has_unsaved_changes", False)
+            except (AttributeError, RuntimeError, TypeError) as _e:
+                logger.warning(
+                    "Failed to check dirty state in StateManager: %s", _e
+                )
+
+    context.current_molecule = new_mol
+    if mark_modified:
+        context.mark_project_modified()
+
+    # Restore Dirty State
+    if should_suppress:
+        sm = getattr(mw, "state_manager", None)
+        if sm:
+            try:
+                if hasattr(sm, "has_unsaved_changes"):
+                    sm.has_unsaved_changes = was_dirty
+                if hasattr(sm, "update_window_title"):
+                    sm.update_window_title()
+            except (AttributeError, RuntimeError, TypeError) as _e:
+                logger.warning(
+                    "Failed to restore dirty state in StateManager: %s", _e
+                )

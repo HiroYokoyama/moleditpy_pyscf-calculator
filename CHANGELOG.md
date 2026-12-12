@@ -8,6 +8,70 @@ Bugs that produced wrong results without any visible error are marked
 of them looked plausible on screen, so files and figures made with an affected
 version are worth checking.
 
+## 5.0.4 — 2026-12-12
+
+- **Wrong results, up to 5.0.3: def2, ma-def2 and LANL2 basis sets ran
+  without their effective core potentials.** Heavy atoms (Rb and beyond for
+  def2) were computed with a valence-only basis and no core, giving
+  meaningless energies and geometries. The matching ECP is now applied;
+  light atoms stay all-electron. Jobs with heavy atoms and these basis sets
+  should be recomputed.
+- **Wrong results, up to 5.0.3: an optimization that did not converge was
+  reported as converged.** Geometry optimizations (geomeTRIC and Berny) and
+  each step of a relaxed scan now report non-convergence in the log and the
+  results, and frequencies run after an unconverged optimization check the
+  gradient first. Optimized geometries, frequencies and relaxed scans from
+  earlier versions whose log shows the step limit was reached should be
+  rechecked.
+- **Wrong results, up to 5.0.3: broken-symmetry singlet scans fell back to
+  the restricted solution after the first point,** and point-group symmetry
+  could undo the broken-symmetry initial guess in any job. Each scan point
+  now keeps the lower broken-symmetry solution, and symmetry is turned off
+  when it would remove the guess. Broken-symmetry scans and jobs run with
+  symmetry should be recomputed.
+- **Wrong results, up to 5.0.3: thermochemistry used a rotational symmetry
+  number of 1 for symmetric molecules** whose geometry was not symmetric to
+  1e-5 Bohr (almost every real geometry), overestimating the entropy by
+  R ln(sigma) and shifting G. The symmetry number is now detected with a
+  realistic tolerance. Gibbs energies and entropies of symmetric molecules
+  should be recomputed.
+- **Wrong results, up to 5.0.3: a frequency job at a non-stationary
+  geometry reported its modes as a minimum or transition state.** The
+  gradient is now checked and the imaginary-mode verdict is withheld when
+  the geometry is not stationary.
+- **Wrong results, up to 5.0.3: "LDA" ran Slater exchange without
+  correlation.** It now runs SVWN (LDA exchange plus VWN correlation). LDA
+  results should be recomputed.
+- **Wrong results, up to 5.0.3: charge and spin restored from a saved
+  project were overwritten by the automatic charge detection,** and the
+  charge field was not rechecked after the molecule was edited. Restored
+  values are now kept, and a calculation asks for confirmation when the
+  charge field differs from the molecule's formal charge.
+- **Wrong results, up to 5.0.3: loading a result geometry could change
+  radicals and charges** by re-perceiving bonds. When the atoms and
+  connectivity are unchanged, only the coordinates are replaced now.
+- **Wrong results, up to 5.0.3: the dipole moment of an ion depended on
+  where the molecule sat in the editor.** It is now taken about the centre
+  of mass.
+- **Wrong results, up to 5.0.3: a numerical-Hessian frequency job left the
+  last displaced geometry in its checkpoint,** so orbitals and properties
+  loaded from it afterwards belonged to that geometry. The reference SCF is
+  written back at the end.
+- **Wrong results, up to 5.0.3: a relaxed-scan point whose final SCF
+  failed kept the previous point's energy.** Such a point is now dropped.
+- A saved scan is rejected when the atoms were renumbered, not only when the
+  molecule changed, so its atom indices cannot point at other atoms.
+- A dispersion correction that has no parameters for the chosen functional
+  is reported before the job starts instead of failing afterwards.
+- A rigid scan that cannot generate any point (atoms in a ring or not bonded)
+  now reports an error instead of finishing empty.
+- The relative scan plot uses the lowest converged point as its zero and
+  highlights the selected frame.
+- Setting threads back to 0 restores the default thread count; saving a
+  project captures the open dialog's settings; resetting clears charge, spin
+  and the scan; a molecule without 3D coordinates no longer crashes the run
+  button.
+
 ## 5.0.3 — 2026-10-31
 
 - **Wrong results, 5.0.2 and earlier, under numeric locales that use a comma

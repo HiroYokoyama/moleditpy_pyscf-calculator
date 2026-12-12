@@ -220,8 +220,14 @@ class ScanResultDialog(QDialog):
         minimum when "Relative" is ticked. Used by the plot, the highlight
         marker and the hover text alike."""
         unit, is_rel = self._energy_settings()
-        ref = min(r["energy"] for r in self.results) if is_rel else 0.0
+        ref = self._reference_energy() if is_rel else 0.0
         return (energy_ha - ref) * _UNIT_FACTORS.get(unit, 1.0)
+
+    def _reference_energy(self):
+        """Zero of the relative scale: the lowest converged point. An
+        unconverged energy is no bound and could shift the whole profile."""
+        conv = [r["energy"] for r in self.results if r.get("converged", True)]
+        return min(conv or [r["energy"] for r in self.results])
 
     def plot_data(self):
         if not self.results:
@@ -249,7 +255,7 @@ class ScanResultDialog(QDialog):
         )  # Use scatter for easier hover detection
         if not all(conv):
             self.canvas.axes.scatter(
-                [], [], c="none", edgecolors="red", s=25, label="SCF not converged"
+                [], [], c="none", edgecolors="red", s=25, label="not converged"
             )
             self.canvas.axes.legend(loc="best")
 
@@ -265,8 +271,10 @@ class ScanResultDialog(QDialog):
         self.canvas.axes.set_title(f"Scan Profile: {self.scan_type}")
         self.canvas.axes.grid(True)
 
-        # Highlight current frame
-        self.highlight_point(0)
+        # Highlight the frame on display (toggling "Relative" used to move
+        # the marker to point 1 while the viewer stayed on another frame).
+        idx = getattr(self, "frame_idx", 0) or 0
+        self.highlight_point(idx if 0 <= idx < len(self.results) else 0)
 
     def on_unit_changed(self, unit):
         """Replot when energy unit changes"""
