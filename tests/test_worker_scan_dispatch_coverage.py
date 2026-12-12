@@ -291,8 +291,8 @@ class TestScanParamsMissing(unittest.TestCase):
 
 
 class TestRigidScan(unittest.TestCase):
-    def test_rdkit_mol_none_still_emits_result(self):
-        """run_rigid_scan bails out early, but run() still emits result/finished."""
+    def test_rdkit_mol_none_fails_the_job(self):
+        """5.0.5: no RDKit molecule is a failure: no result, no finished."""
         chem_mock, _, _ = _make_rd_stub(rd_mol_none=True)
         scan_params = {
             "type": "Dist",
@@ -301,15 +301,15 @@ class TestRigidScan(unittest.TestCase):
             "end": 0.9,
             "steps": 2,
         }
-        w, results, _out_dir = _run(
+        w, _results, _out_dir = _run(
             _base_config("Rigid Scan", scan_params), chem_mock=chem_mock
         )
         w.error_signal.emit.assert_called_once()
         self.assertIn(
             "Failed to create RDKit molecule", w.error_signal.emit.call_args[0][0]
         )
-        w.finished_signal.emit.assert_called_once()
-        self.assertNotIn("scan_results", results)
+        w.finished_signal.emit.assert_not_called()
+        w.result_signal.emit.assert_not_called()
 
     def test_dist_scan_success_writes_csv_and_trajectory(self):
         chem_mock, _rw_mol, _conf = _make_rd_stub()
@@ -459,14 +459,15 @@ class TestRelaxedScan(unittest.TestCase):
             "end": 0.9,
             "steps": 2,
         }
-        w, results, _out_dir = _run(
+        w, _results, _out_dir = _run(
             _base_config("Relaxed Scan", scan_params),
             block_imports=["pyscf.geomopt.geometric_solver"],
         )
         w.error_signal.emit.assert_called_once()
         self.assertIn("geometric", w.error_signal.emit.call_args[0][0])
-        w.finished_signal.emit.assert_called_once()  # run() still emits at the end
-        self.assertNotIn("scan_results", results)
+        # 5.0.5: a failure, not an empty result followed by "finished"
+        w.finished_signal.emit.assert_not_called()
+        w.result_signal.emit.assert_not_called()
 
     def test_dist_relaxed_scan_success(self):
         mol_eq = _make_mol_eq()
@@ -577,11 +578,13 @@ class TestRelaxedScan(unittest.TestCase):
             "end": 0.9,
             "steps": 3,
         }
-        w, results, _out_dir = _run(
+        w, _results, _out_dir = _run(
             _base_config("Relaxed Scan", scan_params), fake_mf=FakeMF()
         )
-        w.finished_signal.emit.assert_called_once()
-        self.assertEqual(results["scan_results"], [])
+        # 5.0.5: no point at all is an error, not an empty profile plot
+        w.finished_signal.emit.assert_not_called()
+        w.error_signal.emit.assert_called_once()
+        self.assertIn("no point", w.error_signal.emit.call_args[0][0])
         all_logs = " ".join(str(c) for c in w.log_signal.emit.call_args_list)
         self.assertIn("Optimization step 1 failed", all_logs)
 

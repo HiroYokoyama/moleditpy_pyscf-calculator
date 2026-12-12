@@ -14,7 +14,7 @@ Strategy:
 
 Coverage targets (freq_vis.py):
   - recalc_curve() empty-freqs guard (line 568)
-  - X-grid creation: linspace(0, max_wn, 1000) (lines 571-572)
+  - X-grid creation: linspace(0, max_wn, n), spacing <= FWHM/5, >= 1000 points
   - Gaussian branch: sigma/2.355 conversion, exp formula (lines 577-584)
   - Lorentzian branch: gamma = sigma/2, Cauchy formula (lines 585-590)
   - set_params() forwarding (lines 559-565)
@@ -180,9 +180,10 @@ class TestRecalcCurveEmpty(unittest.TestCase):
 
 
 class TestRecalcCurveGaussian(unittest.TestCase):
-    def test_curve_x_length_is_1000(self):
-        w = _make_widget([1000.0], [1.0])
-        self.assertEqual(len(w.curve_x), 1000)
+    def test_curve_x_spacing_resolves_the_broadening(self):
+        w = _make_widget([1000.0], [1.0])  # FWHM 20 over 0-4000
+        self.assertGreaterEqual(len(w.curve_x), 1000)
+        self.assertLessEqual(np.diff(w.curve_x).max(), 20.0 / 5 + 1e-9)
 
     def test_curve_x_starts_at_zero(self):
         w = _make_widget([1000.0], [1.0])
@@ -262,9 +263,10 @@ class TestRecalcCurveLorentzian(unittest.TestCase):
         w = _make_widget([1000.0], [1.0], use_gaussian=False)
         self.assertTrue(np.all(np.array(w.curve_y) >= 0.0))
 
-    def test_lorentzian_curve_length_is_1000(self):
+    def test_lorentzian_curve_spacing_resolves_the_broadening(self):
         w = _make_widget([1000.0], [1.0], use_gaussian=False)
-        self.assertEqual(len(w.curve_x), 1000)
+        self.assertGreaterEqual(len(w.curve_x), 1000)
+        self.assertLessEqual(np.diff(w.curve_x).max(), 20.0 / 5 + 1e-9)
 
     def test_lorentzian_half_width_at_half_max(self):
         """At x = freq + gamma, Lorentzian = 0.5 of peak."""

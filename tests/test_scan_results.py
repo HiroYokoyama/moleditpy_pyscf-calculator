@@ -236,6 +236,8 @@ class TestScanResults(unittest.TestCase):
         )
         sr_mod.QMessageBox.information = MagicMock()
 
+        self.dialog.unit_combo.currentText.return_value = "Hartree"
+        self.dialog.chk_relative.isChecked.return_value = False
         try:
             self.dialog.save_csv()
         finally:
@@ -248,7 +250,8 @@ class TestScanResults(unittest.TestCase):
             "/fake/path.csv", "w", newline="", encoding="utf-8"
         )
         handle = mock_file()
-        handle.write.assert_any_call("step,value,energy\r\n")
+        # 5.0.5: the absolute energy column names its unit
+        handle.write.assert_any_call("step,value,energy (Hartree)\r\n")
         handle.write.assert_any_call("0,1.0,-76.0\r\n")
 
 

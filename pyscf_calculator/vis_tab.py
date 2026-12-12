@@ -175,7 +175,9 @@ class VisTab(QWidget):
         # File List (Results)
         layout.addWidget(QLabel("Visualization Files:"))
         self.file_list = QListWidget()
-        self.file_list.itemClicked.connect(self.on_file_selected)
+        # A new selection loads through currentItemChanged; a click only
+        # redraws the file already selected (see _on_file_clicked).
+        self.file_list.itemClicked.connect(self._on_file_clicked)
         self.file_list.currentItemChanged.connect(self.on_file_selected)
         layout.addWidget(self.file_list)
 
@@ -238,7 +240,7 @@ class VisTab(QWidget):
 
         # Min/Max Controls
         range_layout = QHBoxLayout()
-        range_layout.addWidget(QLabel("Min/Max:"))
+        range_layout.addWidget(QLabel("Min/Max (a.u.):"))
 
         self.m_min_spin = QDoubleSpinBox()
         self.m_min_spin.setRange(-10.0, 10.0)
@@ -303,11 +305,23 @@ class VisTab(QWidget):
     def log(self, msg):
         self.parent_dialog.log(msg)
 
+    _HISTORY_LIMIT = 10
+
     def _add_to_history(self, d):
+        """Make d the newest history entry: a project reopen auto-loads the
+        last one, so a re-loaded folder moves to the end."""
         if not hasattr(self.parent_dialog, "calc_history"):
             self.parent_dialog.calc_history = []
-        if d not in self.parent_dialog.calc_history:
-            self.parent_dialog.calc_history.append(d)
+        history = self.parent_dialog.calc_history
+        if d not in history:
+            history.append(d)
+            self._history_changed = True
+        elif history[-1] != d:
+            history.remove(d)
+            history.append(d)
+            self._history_changed = True
+        while len(history) > self._HISTORY_LIMIT:
+            history.pop(0)
             self._history_changed = True
         self.parent_dialog.update_internal_state()
 
@@ -341,14 +355,18 @@ class VisTab(QWidget):
             # Do NOT update result_path_display for scans to keep primary result context
             # self.result_path_display.setText(d)
 
-            self._add_to_history(d)
-
-            # Load scan results
+            # Load scan results; only a folder that loaded enters the history
             try:
                 self.load_scan_results(d, update_structure=update_structure)
             except Exception as e:  # noqa: BLE001 -- Qt slot: an escaping exception aborts the host app (PySide6)
                 self.log(f"Error loading scan results: {e}")
                 QMessageBox.warning(self, "Error", f"Failed to load scan results: {e}")
+                return
+            self._add_to_history(d)
+            if getattr(self, "_history_changed", False):
+                if self.context:
+                    self.context.mark_project_modified()
+                self._history_changed = False
             return
 
         # Regular checkpoint-based loading
@@ -365,9 +383,10 @@ class VisTab(QWidget):
                 )
                 return
 
-        self.result_path_display.setText(d)
-
-        self._add_to_history(d)
+        # The path display and the history follow the result actually shown:
+        # both are set in on_load_finished, so a failed load leaves them on
+        # the previous (still loaded) result.
+        self._pending_result_dir = d
 
         if LoadWorker is None:
             QMessageBox.critical(self, "Error", "LoadWorker not available.")
@@ -459,6 +478,14 @@ class VisTab(QWidget):
         self.log("Result loaded successfully.")
         self.parent_dialog.progress_bar.hide()
 
+        loaded_dir = getattr(self, "_pending_result_dir", None)
+        if not loaded_dir and result_data.get("chkfile"):
+            loaded_dir = os.path.dirname(os.path.abspath(result_data["chkfile"]))
+        self._pending_result_dir = None
+        if loaded_dir:
+            self.result_path_display.setText(loaded_dir)
+            self._add_to_history(loaded_dir)
+
         if getattr(self, "_history_changed", False):
             if self.context:
                 self.context.mark_project_modified()
@@ -518,18 +545,24 @@ class VisTab(QWidget):
             self.btn_show_diagram.setEnabled(True)
             self.btn_run_analysis.setEnabled(True)
 
-        if result_data.get("loaded_xyz", None):
-            self.optimized_xyz = result_data["loaded_xyz"]
-            self.parent_dialog.optimized_xyz = result_data[
-                "loaded_xyz"
-            ]  # Expose to parent
-            self.btn_load_geom.setEnabled(True)
-        elif result_data.get("optimized_xyz", None):
-            self.optimized_xyz = result_data["optimized_xyz"]
-            self.parent_dialog.optimized_xyz = result_data[
-                "optimized_xyz"
-            ]  # Expose to parent
-            self.btn_load_geom.setEnabled(True)
+        # Only an optimization produces a structure worth putting back into
+        # the editor; a single point / frequency / TDDFT result holds the
+        # input geometry, and loading it would undo the user's edits.
+        is_opt = bool(
+            result_data.get("optimized_xyz", None)
+            or getattr(self, "_pending_is_opt", False)
+            or self._is_optimization_folder(self.last_out_dir)
+        )
+        result_xyz = result_data.get("loaded_xyz", None) or result_data.get(
+            "optimized_xyz", None
+        )
+        if result_xyz:
+            # Kept for an explicit manual load, which shows the result's
+            # structure whatever the job was.
+            self.optimized_xyz = result_xyz
+            if is_opt:
+                self.parent_dialog.optimized_xyz = result_xyz  # Expose to parent
+                self.btn_load_geom.setEnabled(True)
 
         try:
             self.populate_analysis_options()
@@ -577,10 +610,6 @@ class VisTab(QWidget):
                 ):
                     return
                 # Strict Check: ONLY update source if it is an optimization result
-                is_opt = result_data.get("optimized_xyz", None) or getattr(
-                    self, "_pending_is_opt", False
-                )
-
                 # Clear pending flag
                 self._pending_is_opt = False
 
@@ -850,6 +879,20 @@ class VisTab(QWidget):
             else:
                 occ_a = []
 
+        def n_mo_for(spin):
+            """Number of MOs of one spin channel (0 alpha, 1 beta), or None
+            when no MO energies are known."""
+            try:
+                energies = self.mo_data.get("energies") if self.mo_data else None
+                if energies is None or len(energies) == 0:
+                    return None
+                first = energies[0]
+                if isinstance(first, (list, tuple)) or hasattr(first, "__len__"):
+                    return len(energies[spin] if len(energies) > spin else first)
+                return len(energies)
+            except (TypeError, IndexError, AttributeError):
+                return None
+
         def add_orb_items(
             suffix="",
             label_suffix="",
@@ -857,19 +900,6 @@ class VisTab(QWidget):
             range_homo=range(5),
             check_somo=False,
         ):
-            # LUMOs
-            for i in reversed(range_lumo):
-                label = "LUMO" if i == 0 else f"LUMO+{i}"
-                full_label = f"{label}{label_suffix}"
-                task_str = f"{label}{suffix}"
-
-                item = QListWidgetItem(full_label)
-                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                item.setCheckState(Qt.CheckState.Unchecked)
-                item.setData(Qt.ItemDataRole.UserRole, task_str)
-                self.orb_list.addItem(item)
-
-            # HOMOs
             if "Beta" in label_suffix:
                 current_occ = occ_b
             else:
@@ -882,6 +912,26 @@ class VisTab(QWidget):
                     if o > occ_threshold:
                         my_homo_idx = idx
 
+            # LUMOs -- only as many as there are virtual orbitals
+            n_mo = n_mo_for(1 if "Beta" in label_suffix else 0)
+            if current_occ:
+                n_mo = max(n_mo or 0, len(current_occ))
+            if n_mo is not None:
+                n_virt = max(0, n_mo - (my_homo_idx + 1))
+                range_lumo = [i for i in range_lumo if i < n_virt]
+            for i in reversed(range_lumo):
+                label = "LUMO" if i == 0 else f"LUMO+{i}"
+                full_label = f"{label}{label_suffix}"
+                task_str = f"{label}{suffix}"
+
+                item = QListWidgetItem(full_label)
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Unchecked)
+                item.setData(Qt.ItemDataRole.UserRole, task_str)
+                self.orb_list.addItem(item)
+
+            # HOMOs
+            n_somo = 0
             for i in range_homo:
                 target_idx = my_homo_idx - i
                 if target_idx < 0:
@@ -897,7 +947,9 @@ class VisTab(QWidget):
                         is_roks_somo = True
 
                 if is_roks_somo:
-                    label = "SOMO"
+                    # one label per singly occupied orbital: SOMO, SOMO-1, ...
+                    label = "SOMO" if n_somo == 0 else f"SOMO-{n_somo}"
+                    n_somo += 1
                 elif i == 0:
                     label = "HOMO"
                 else:
@@ -934,34 +986,61 @@ class VisTab(QWidget):
                 if "esp.cube" in basenames and "density.cube" in basenames:
                     should_disable = True
             elif task_data and task_data != "ESP":
-                search_label = task_data.upper().replace(" ", "")
-                mo_prefix_match = re.match(r"^MO(\d+)", search_label)
-                if mo_prefix_match:
-                    try:
-                        # anchor to leading MO<digits>; blanket replace ate "MO" in HOMO/LUMO
-                        mo_idx = mo_prefix_match.group(1)
-                        padded_idx = f"{int(mo_idx):03d}"
-                        for bn in basenames:
-                            if bn.startswith(
-                                (f"{mo_idx}_", f"{padded_idx}_")
-                            ) and bn.endswith(".cube"):
-                                should_disable = True
-                                break
-                    except ValueError as _e:
-                        logger.warning("unparseable MO task %r: %s", task_data, _e)
-                else:
-                    for bn in basenames:
-                        if ".cube" in bn:
-                            parts = bn.replace(".cube", "").split("_")
-                            if len(parts) >= 2:
-                                file_label = "_".join(parts[1:]).upper()
-                                if file_label == search_label:
-                                    should_disable = True
-                                    break
+                should_disable = self._task_has_cube(task_data, basenames)
 
             if should_disable:
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
                 item.setCheckState(Qt.CheckState.Unchecked)
+
+    # Orbital cubes are named <1-based index, 3 digits><a|b for UHF>_<label>
+    # (e.g. 005_HOMO.cube, 005a_HOMO.cube, 006b_LUMO.cube, 005_SOMO.cube),
+    # with "_<n>" appended when the name was already taken.
+    _ORBITAL_CUBE = re.compile(r"^(\d+)([ab]?)_(.+?)(?:_\d+)?\.cube$")
+
+    @classmethod
+    def _task_has_cube(cls, task_data, basenames):
+        """True when one of basenames (lower-case) is the cube of the orbital
+        task task_data ("MO 5_HOMO_A", "LUMO+1_B", "LUMO", "SpinDensity"...)."""
+        search_label = task_data.upper().replace(" ", "")
+        spin = ""
+        spin_match = re.search(r"_([AB])$", search_label)
+        if spin_match:
+            spin = spin_match.group(1).lower()
+            search_label = search_label[: spin_match.start()]
+        # Without a spin suffix the worker writes alpha for UHF, no letter
+        # for a restricted result.
+        spins = (spin,) if spin else ("", "a")
+        mo_prefix_match = re.match(r"^MO(\d+)", search_label)
+        if mo_prefix_match:
+            # anchor to leading MO<digits>; blanket replace ate "MO" in HOMO/LUMO.
+            # The index identifies the orbital whatever its label (the worker
+            # names a singly occupied orbital SOMO, not HOMO).
+            try:
+                mo_idx = int(mo_prefix_match.group(1))
+            except ValueError as _e:
+                logger.warning("unparseable MO task %r: %s", task_data, _e)
+                return False
+            for bn in basenames:
+                m = cls._ORBITAL_CUBE.match(bn)
+                if m and int(m.group(1)) == mo_idx and m.group(2) in spins:
+                    return True
+            return False
+        if not re.fullmatch(r"(HOMO|LUMO|SOMO)([+-]\d+)?", search_label):
+            # Other properties: compare the label part of the name
+            for bn in basenames:
+                if ".cube" in bn:
+                    parts = bn.replace(".cube", "").split("_")
+                    if len(parts) >= 2 and "_".join(parts[1:]).upper() == search_label:
+                        return True
+            return False
+        labels = {search_label}
+        if search_label.startswith(("HOMO", "SOMO")):
+            labels |= {"HOMO" + search_label[4:], "SOMO" + search_label[4:]}
+        for bn in basenames:
+            m = cls._ORBITAL_CUBE.match(bn)
+            if m and m.group(2) in spins and m.group(3).upper() in labels:
+                return True
+        return False
 
     def run_selected_analysis(self):
         if not self.chkfile_path:
@@ -1115,20 +1194,51 @@ class VisTab(QWidget):
                 last_item = item
 
             if target_item:
-                self.file_list.setCurrentItem(target_item)
-                self.file_list.scrollToItem(target_item)
-                self.on_file_selected(target_item)
+                self._select_file_item(target_item)
             elif last_item and new_files:
-                self.file_list.setCurrentItem(last_item)
-                self.file_list.scrollToItem(last_item)
-                self.on_file_selected(last_item)
+                self._select_file_item(last_item)
+
+    def _select_file_item(self, item):
+        """Make item current and show it, loading the cube once: a change of
+        the current item loads it through currentItemChanged."""
+        self.file_list.scrollToItem(item)
+        if self.file_list.currentItem() is item:
+            self.on_file_selected(item)
+        else:
+            self.file_list.setCurrentItem(item)
+
+    def _visualization_shown(self):
+        if self.mode == "mapped":
+            return bool(self.mapped_visualizer and self.mapped_visualizer.actor)
+        return bool(self.visualizer and self.visualizer.actors)
+
+    @Slot(object)
+    def _on_file_clicked(self, item):
+        """A click on the file that is already selected redraws it with the
+        current settings (it may have been cleared) instead of re-reading
+        the cube and resetting the isovalue. Any other click loads it."""
+        try:
+            if not item:
+                return
+            if item.toolTip() and item.toolTip() == getattr(
+                self, "_selected_path", None
+            ):
+                if not self._visualization_shown():
+                    self.update_visualization()
+                return
+            self.on_file_selected(item)
+        except Exception as e:  # noqa: BLE001 -- Qt slot: an escaping exception aborts the host app (PySide6)
+            self.log(f"Error showing visualization file: {e}")
 
     def on_file_selected(self, item, previous=None):
         if not item:
             return
         self.clear_3d_actors()
         path = item.toolTip()
+        self._selected_path = path
         if not path or not os.path.exists(path):
+            if path:
+                self.log(f"Visualization file not found: {path}")
             return
 
         dirname = os.path.dirname(path)
@@ -1147,12 +1257,18 @@ class VisTab(QWidget):
 
         try:
             if is_esp_pair:
-                self.switch_to_mapped_mode(surf_file, prop_file)
+                if self.switch_to_mapped_mode(surf_file, prop_file) is False:
+                    # The pair is unusable (logged): show the ESP cube alone
+                    self.log(f"Showing {basename} as isosurfaces instead.")
+                    self.switch_to_standard_mode(path)
             else:
                 self.switch_to_standard_mode(path)
         except Exception as e:  # noqa: BLE001 -- Qt slot: an escaping exception aborts the host app (PySide6)
             self.log(f"Error loading visualization file: {e}")
-            self.switch_to_standard_mode(path)
+            try:
+                self.switch_to_standard_mode(path)
+            except Exception as e2:  # noqa: BLE001 -- Qt slot: see above
+                self.log(f"Error loading visualization file: {e2}")
 
     def switch_to_standard_mode(self, path):
         self.mode = "standard"
@@ -1170,19 +1286,32 @@ class VisTab(QWidget):
         if not self.visualizer:
             self.visualizer = CubeVisualizer(self.context.get_main_window())
 
-        if self.visualizer.load_file(path):
-            self.iso_spin.blockSignals(True)
-            try:
-                new_max = max(10.0, self.visualizer.data_max)
-                if new_max <= 0:
-                    new_max = 1.0
-                self.iso_spin.setRange(0.0001, new_max)
-                self.iso_spin.setValue(
-                    default_isovalue(path) if default_isovalue is not None else 0.04
-                )
-            finally:
-                self.iso_spin.blockSignals(False)
-            self.update_visualization()
+        if not self.visualizer.load_file(path):
+            # Nothing can be drawn: say why and leave no live controls.
+            err = getattr(self.visualizer, "last_error", None)
+            self.log(
+                f"Could not display {os.path.basename(path)}"
+                + (f": {err}" if isinstance(err, str) and err else ".")
+            )
+            self.loaded_file = None
+            self.vis_controls.setEnabled(False)
+            return False
+        note = getattr(self.visualizer, "load_note", None)
+        if isinstance(note, str) and note:
+            self.log(note)
+        self.iso_spin.blockSignals(True)
+        try:
+            new_max = max(10.0, self.visualizer.data_max)
+            if new_max <= 0:
+                new_max = 1.0
+            self.iso_spin.setRange(0.0001, new_max)
+            self.iso_spin.setValue(
+                default_isovalue(path) if default_isovalue is not None else 0.04
+            )
+        finally:
+            self.iso_spin.blockSignals(False)
+        self.update_visualization()
+        return True
 
     def switch_to_mapped_mode(self, surf_file, prop_file):
         self.mode = "mapped"
@@ -1197,27 +1326,57 @@ class VisTab(QWidget):
         if not self.mapped_visualizer:
             self.mapped_visualizer = MappedVisualizer(self.context.get_main_window())
 
-        if self.mapped_visualizer.load_files(surf_file, prop_file):
-            self.m_iso_spin.blockSignals(True)
-            self.m_iso_spin.setValue(0.004)
-            self.m_iso_spin.blockSignals(False)
+        self._last_mapped_error = None
+        if not self.mapped_visualizer.load_files(surf_file, prop_file):
+            err = getattr(self.mapped_visualizer, "last_error", None)
+            self.log(
+                f"Could not map {os.path.basename(prop_file)} onto "
+                f"{os.path.basename(surf_file)}"
+                + (f": {err}" if isinstance(err, str) and err else ".")
+            )
+            self.mapped_group.hide()
+            return False
+        note = getattr(self.mapped_visualizer, "load_note", None)
+        if isinstance(note, str) and note:
+            self.log(note)
 
-            p_min, p_max = self.mapped_visualizer.get_mapped_range(0.004)
+        self.m_iso_spin.blockSignals(True)
+        self.m_iso_spin.setValue(0.004)
+        self.m_iso_spin.blockSignals(False)
 
-            if p_max - p_min < 1e-9:
-                p_max += 0.05
-                p_min -= 0.05
+        p_min, p_max = self.mapped_visualizer.get_mapped_range(0.004)
+        self._set_mapped_range(*self._symmetric_range(p_min, p_max))
+        self.update_mapped_vis()
+        return True
 
-            ui_min = min(-0.1, p_min)
-            ui_max = max(0.1, p_max)
+    @staticmethod
+    def _symmetric_range(p_min, p_max):
+        """A colour range centred on zero, so that zero potential gets the
+        colormap's neutral colour: +-max(|min|, |max|)."""
+        bound = max(abs(p_min), abs(p_max))
+        if bound < 1e-9:
+            bound = 0.05
+        return -bound, bound
 
-            self.m_min_spin.setRange(ui_min * 10, ui_max * 10)
-            self.m_max_spin.setRange(ui_min * 10, ui_max * 10)
-
-            self.m_min_spin.setValue(p_min)
-            self.m_max_spin.setValue(p_max)
-
-            self.update_mapped_vis()
+    def _set_mapped_range(self, lo, hi):
+        """Put lo/hi into the Min/Max spins, widening both spins' ranges
+        first so the values are never clamped, with signals blocked (the
+        caller redraws once; a half-set range would draw min > max)."""
+        lo, hi = sorted((float(lo), float(hi)))
+        spins = (self.m_min_spin, self.m_max_spin)
+        for spin in spins:
+            spin.blockSignals(True)
+        try:
+            # always contains [lo, hi], with room to adjust by hand
+            ui_min = min(-0.1, lo) * 10
+            ui_max = max(0.1, hi) * 10
+            for spin in spins:
+                spin.setRange(ui_min, ui_max)
+            self.m_min_spin.setValue(lo)
+            self.m_max_spin.setValue(hi)
+        finally:
+            for spin in spins:
+                spin.blockSignals(False)
 
     def update_visualization(self):
         if self.mode == "mapped":
@@ -1237,26 +1396,24 @@ class VisTab(QWidget):
         val_max = self.m_max_spin.value()
         cmap = self.cmap_combo.currentText()
         opacity = self.m_op_slider.value() / 100.0
-        self.mapped_visualizer.update_mesh(
-            iso, opacity, cmap=cmap, clim=[val_min, val_max]
+        # (update_mesh titles the colour bar "ESP (a.u.)")
+        ok = self.mapped_visualizer.update_mesh(
+            iso, opacity, cmap=cmap, clim=sorted((val_min, val_max))
         )
+        # A surface that cannot be drawn (e.g. the ESP cube does not cover
+        # it) is reported once in the log, not only in the Python log.
+        err = getattr(self.mapped_visualizer, "last_error", None)
+        err = err if ok is False and isinstance(err, str) else None
+        if err and err != getattr(self, "_last_mapped_error", None):
+            self.log(f"ESP surface could not be drawn: {err}")
+        self._last_mapped_error = err
 
     def fit_mapped_range(self):
         if not self.mapped_visualizer:
             return
         iso = self.m_iso_spin.value()
         p_min, p_max = self.mapped_visualizer.get_mapped_range(iso)
-        if p_max - p_min < 1e-9:
-            p_max += 0.05
-            p_min -= 0.05
-        cur_min = self.m_min_spin.minimum()
-        cur_max = self.m_max_spin.maximum()
-        if p_min < cur_min:
-            self.m_min_spin.setMinimum(p_min - 1.0)
-        if p_max > cur_max:
-            self.m_max_spin.setMaximum(p_max + 1.0)
-        self.m_min_spin.setValue(p_min)
-        self.m_max_spin.setValue(p_max)
+        self._set_mapped_range(*self._symmetric_range(p_min, p_max))
         self.update_mapped_vis()
 
     def choose_color(self, mode):
@@ -1302,9 +1459,9 @@ class VisTab(QWidget):
 
     def update_geometry(self, xyz):
         self.clear_3d_actors()
-        if self.freq_vis:
-            _teardown(self.freq_vis.cleanup, "freq_vis.cleanup")
-            self.freq_vis = None
+        # The frequency window animates the old molecule object: close it
+        # (dock included), not just drop the visualizer reference.
+        self.close_freq_window()
         update_molecule_from_xyz(self.context, xyz)
         eam = getattr(self.context.get_main_window(), "edit_actions_manager", None)
         if hasattr(eam, "push_undo_state"):
@@ -1400,9 +1557,7 @@ class VisTab(QWidget):
         for i in range(self.file_list.count()):
             item = self.file_list.item(i)
             if os.path.normpath(item.toolTip()) == norm_path:
-                self.file_list.setCurrentItem(item)
-                self.file_list.scrollToItem(item)
-                self.on_file_selected(item)
+                self._select_file_item(item)
                 found = True
                 break
         if not found:
@@ -1462,35 +1617,44 @@ class VisTab(QWidget):
         table.setColumnCount(3)
         table.setHorizontalHeaderLabels(["Property", "Value", "Unit"])
 
+        # PySCF's bare keys are easy to misread (E_tot is the thermal
+        # internal energy, not the SCF energy): label them, key kept visible.
         order = ["E_tot", "H_tot", "G_tot", "ZPE", "S_tot", "Cv_tot"]
+        labels = {
+            "E0": "Electronic energy E0 (E0)",
+            "E_0K": "Energy at 0 K, E0 + ZPE (E_0K)",
+            "E_tot": "Internal energy E (E_tot)",
+            "H_tot": "Enthalpy H (H_tot)",
+            "G_tot": "Gibbs free energy G (G_tot)",
+            "ZPE": "Zero-point energy (ZPE)",
+            "S_tot": "Entropy S (S_tot)",
+            "Cv_tot": "Heat capacity Cv (Cv_tot)",
+            "Cp_tot": "Heat capacity Cp (Cp_tot)",
+        }
+
+        # full-precision values for the CSV export (the cells are rounded)
+        table.exact_values = {}
+
+        def add_row(row, key, val, unit):
+            shown, shown_unit, exact = self._thermo_cells(val, unit)
+            table.insertRow(row)
+            table.setItem(row, 0, QTableWidgetItem(labels.get(key, key)))
+            table.setItem(row, 1, QTableWidgetItem(shown))
+            table.setItem(row, 2, QTableWidgetItem(shown_unit))
+            if exact is not None:
+                table.exact_values[(row, 1)] = exact
+
         row = 0
         for k in order:
             if k in data:
-                v = data[k]
-                val, unit = flatten_value(v)
-                if not unit:
-                    unit = "Ha"
-                table.insertRow(row)
-                table.setItem(row, 0, QTableWidgetItem(k))
-                table.setItem(
-                    row,
-                    1,
-                    QTableWidgetItem(
-                        f"{float(val):.6f}"
-                        if isinstance(val, (int, float))
-                        else str(val)
-                    ),
-                )
-                table.setItem(row, 2, QTableWidgetItem(unit))
+                val, unit = flatten_value(data[k])
+                add_row(row, k, val, unit or "Eh")
                 row += 1
 
         for k, v in data.items():
             if k not in order:
                 val, unit = flatten_value(v)
-                table.insertRow(row)
-                table.setItem(row, 0, QTableWidgetItem(k))
-                table.setItem(row, 1, QTableWidgetItem(str(val)))
-                table.setItem(row, 2, QTableWidgetItem(unit if unit else ""))
+                add_row(row, k, val, unit or "")
                 row += 1
 
         table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -1506,6 +1670,26 @@ class VisTab(QWidget):
         layout.addLayout(btn_layout)
         dlg.exec()
 
+    # Hartree per particle -> J/mol (CODATA 2018 Eh times N_A)
+    _HARTREE_TO_J_PER_MOL = 4.3597447222071e-18 * 6.02214076e23
+
+    @classmethod
+    def _thermo_cells(cls, val, unit):
+        """(shown value, shown unit, full-precision value) of one thermo
+        row. Entropies / heat capacities (Eh/K, ~1e-5) are shown in
+        J/(mol K); energies with enough digits to tell rows apart."""
+        unit = unit or ""
+        is_number = isinstance(val, (int, float)) and not isinstance(val, bool)
+        if not is_number:
+            return ("" if val is None else str(val), unit, None)
+        val = float(val)
+        if unit.replace(" ", "") in ("Eh/K", "Ha/K", "hartree/K"):
+            val *= cls._HARTREE_TO_J_PER_MOL
+            return (f"{val:.4f}", "J/(mol K)", repr(val))
+        if unit in ("Eh", "Ha", "hartree"):
+            return (f"{val:.8f}", unit, repr(val))
+        return (f"{val:.10g}", unit, repr(val))
+
     def export_thermo_csv(self, table):
         fname, _ = QFileDialog.getSaveFileName(
             self, "Export CSV", "thermo.csv", "CSV (*.csv)"
@@ -1520,11 +1704,18 @@ class VisTab(QWidget):
                     for i in range(table.columnCount())
                 ]
                 writer.writerow(headers)
+                exact_values = getattr(table, "exact_values", None) or {}
                 for r in range(table.rowCount()):
-                    row = [
-                        table.item(r, c).text() if table.item(r, c) else ""
-                        for c in range(table.columnCount())
-                    ]
+                    row = []
+                    for c in range(table.columnCount()):
+                        item = table.item(r, c)
+                        # the unrounded value where the cell shows a rounded one
+                        exact = exact_values.get((r, c))
+                        row.append(
+                            exact
+                            if exact is not None
+                            else (item.text() if item else "")
+                        )
                     writer.writerow(row)
             QMessageBox.information(self, "Success", f"Exported to {fname}")
         except OSError as e:
@@ -1534,10 +1725,30 @@ class VisTab(QWidget):
         """Called when a calculation finishes to auto-load results."""
         out_dir = result_data.get("out_dir", None)
         if out_dir:
-            self.result_path_display.setText(out_dir)
-            # update_structure=True to refresh geometry if optimized
+            # The path display is set by the load itself (on success, and not
+            # for a scan, whose folder is no analysable result).
+            # Only an optimization replaces the editor structure: a single
+            # point keeps whatever the user drew while it ran.
             is_opt = bool(result_data.get("optimized_xyz"))
-            self.load_result_folder(out_dir, update_structure=True, is_opt_job=is_opt)
+            self.load_result_folder(out_dir, update_structure=is_opt, is_opt_job=is_opt)
+
+    @staticmethod
+    def _is_optimization_folder(folder):
+        """True when the job that wrote folder was an optimization, read
+        from the "# Job Type:" line of its pyscf_input.py."""
+        if not folder:
+            return False
+        try:
+            with open(os.path.join(folder, "pyscf_input.py"), encoding="utf-8") as fh:
+                for _ in range(20):
+                    line = fh.readline()
+                    if not line:
+                        break
+                    if line.startswith("# Job Type:"):
+                        return "Optimization" in line
+        except (OSError, UnicodeDecodeError, TypeError, ValueError):
+            return False
+        return False
 
     def close_freq_window(self):
         """Close frequency visualization dock/window if open."""

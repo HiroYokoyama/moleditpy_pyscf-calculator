@@ -155,10 +155,11 @@ class TestTddftTable(unittest.TestCase):
         # CSV content includes headers and data
         handle = mock_file()
         handle.write.assert_any_call(
-            "state,excitation_energy_ev,wavelength_nm,oscillator_strength,energy_total\r\n"
+            "state,excitation_energy_ev,wavelength_nm,oscillator_strength,"
+            "energy_total,converged\r\n"
         )
-        # Check that it tried to write row 1
-        handle.write.assert_any_call("1,4.5678,271.3,0.015,-76.4321\r\n")
+        # Check that it tried to write row 1 (no "converged" key: empty cell)
+        handle.write.assert_any_call("1,4.5678,271.3,0.015,-76.4321,\r\n")
 
     def test_populate_empty(self):
         table = TddftTable.__new__(TddftTable)
@@ -199,7 +200,7 @@ class TestTddftTable(unittest.TestCase):
         tddft_mod.TddftTable.__init__(table, results=self.mock_results)
 
         self.assertEqual(table.results, self.mock_results)
-        mock_table.return_value.setColumnCount.assert_called_with(5)
+        mock_table.return_value.setColumnCount.assert_called_with(6)
 
 
 if __name__ == "__main__":

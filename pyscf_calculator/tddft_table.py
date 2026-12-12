@@ -26,6 +26,13 @@ def _wavelength_text(value):
         return "n/a"
     return f"{nm:.2f}"
 
+
+_UNCONVERGED_TIP = (
+    "This excited state did not converge in the Davidson solver: "
+    "its energy and oscillator strength are not reliable."
+)
+
+
 class TddftTable(QDialog):
     def __init__(self, parent=None, results=None):
         super().__init__(parent)
@@ -46,9 +53,16 @@ class TddftTable(QDialog):
 
         # Table
         self.table = QTableWidget()
-        self.table.setColumnCount(5)
+        self.table.setColumnCount(6)
         self.table.setHorizontalHeaderLabels(
-            ["State", "Energy (eV)", "Wavelength (nm)", "Osc. Strength", "Total E (Ha)"]
+            [
+                "State",
+                "Energy (eV)",
+                "Wavelength (nm)",
+                "Osc. Strength",
+                "Total E (Ha)",
+                "Converged",
+            ]
         )
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -74,7 +88,13 @@ class TddftTable(QDialog):
         for i, row in enumerate(self.results):
             # Items
             # state, excitation_energy_ev, wavelength_nm, oscillator_strength, energy_total
-            state_item = QTableWidgetItem(str(row.get("state", i + 1)))
+            # Files written before 5.0.5 carry no "converged" key: unknown.
+            conv = row.get("converged")
+            unconverged = conv is not None and not conv
+            state_txt = str(row.get("state", i + 1))
+            if unconverged:
+                state_txt += " *"  # unconverged: marked on the whole row
+            state_item = QTableWidgetItem(state_txt)
             state_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
             ev_val = row.get("excitation_energy_ev", 0.0)
@@ -101,11 +121,18 @@ class TddftTable(QDialog):
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
             )
 
-            self.table.setItem(i, 0, state_item)
-            self.table.setItem(i, 1, ev_item)
-            self.table.setItem(i, 2, nm_item)
-            self.table.setItem(i, 3, osc_item)
-            self.table.setItem(i, 4, tot_item)
+            conv_txt = "-" if conv is None else ("Yes" if conv else "NO")
+            conv_item = QTableWidgetItem(conv_txt)
+            conv_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            if conv is None:
+                conv_item.setToolTip("Not recorded in this result file.")
+
+            items = (state_item, ev_item, nm_item, osc_item, tot_item, conv_item)
+            if unconverged:
+                for item in items:
+                    item.setToolTip(_UNCONVERGED_TIP)
+            for col, item in enumerate(items):
+                self.table.setItem(i, col, item)
 
     def save_csv(self):
         if not self.results:
@@ -127,7 +154,9 @@ class TddftTable(QDialog):
                             "wavelength_nm",
                             "oscillator_strength",
                             "energy_total",
+                            "converged",
                         ],
+                        extrasaction="ignore",
                     )
                     writer.writeheader()
                     writer.writerows(self.results)
