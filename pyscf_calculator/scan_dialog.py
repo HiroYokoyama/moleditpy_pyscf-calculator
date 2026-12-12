@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 from rdkit import Chem
 from rdkit.Chem import rdMolTransforms
 
-from .utils import atom_order_signature, validate_scan_params
+from .utils import atom_order_signature, order_scan_atoms, validate_scan_params
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +31,7 @@ class ScanDialog(QDialog):
 
         # Scan Parameters
         self.selected_atoms = []
+        self.order_unknown = False
         self.scan_params = {}  # {type, atoms, start, end, steps}
 
         self.setWindowTitle("Surface Scan Setup")
@@ -126,7 +127,16 @@ class ScanDialog(QDialog):
         form.addRow("End:", self.edit_end)
 
         self.edit_steps = QLineEdit("10")
-        form.addRow("Steps:", self.edit_steps)
+        self.edit_steps.setToolTip(
+            "Number of geometries computed, start and end included. "
+            "The step size is (End - Start) / (Points - 1)."
+        )
+        self.edit_steps.textChanged.connect(self._update_step_hint)
+        self.edit_start.textChanged.connect(self._update_step_hint)
+        self.edit_end.textChanged.connect(self._update_step_hint)
+        form.addRow("Points (incl. start and end):", self.edit_steps)
+        self.lbl_step_size = QLabel("")
+        form.addRow("Step size:", self.lbl_step_size)
 
         self.grp_params.setLayout(form)
         layout.addWidget(self.grp_params)
@@ -148,6 +158,19 @@ class ScanDialog(QDialog):
         btn_layout.addWidget(self.btn_cancel)
 
         layout.addLayout(btn_layout)
+
+    def _update_step_hint(self, *_args):
+        try:
+            start = float(self.edit_start.text())
+            end = float(self.edit_end.text())
+            points = int(self.edit_steps.text())
+        except (TypeError, ValueError):
+            self.lbl_step_size.setText("")
+            return
+        if points < 2:
+            self.lbl_step_size.setText("")
+            return
+        self.lbl_step_size.setText(f"{(end - start) / (points - 1):.4g}")
 
     def _auto_update_selection(self):
         """Check main window selection and update state."""
@@ -172,22 +195,47 @@ class ScanDialog(QDialog):
 
         # 2. Check direct 3D selection (Fallback - Unordered Set)
         elif hasattr(e3d, "selected_atoms_3d") and e3d.selected_atoms_3d:
-            # Note: Set is unordered. We can't guarantee A-B-C order.
-            # But sorting breaks geometry too. Better to rely on Measurement Mode.
-            new_selection = list(e3d.selected_atoms_3d)
+            # A set has no order, and the scan coordinate depends on it
+            # (which atom is the angle's vertex, the dihedral's chain), so
+            # the order is taken from the bonds -- or refused.
+            raw = sorted(x for x in e3d.selected_atoms_3d if isinstance(x, int))
+            ordered = raw
+            if 3 <= len(raw) <= 4:
+                mol = self.context.current_molecule if self.context else None
+                ordered = order_scan_atoms(mol, raw)
+            if ordered is None:
+                if raw != self.selected_atoms or not getattr(self, "order_unknown", False):
+                    self.selected_atoms = raw
+                    self.order_unknown = True
+                    self.update_ui_state()
+                return
+            new_selection = ordered
 
         # Limit to 4 atoms
         if len(new_selection) > 4:
             new_selection = new_selection[:4]
 
         # Update if changed
-        if new_selection != self.selected_atoms:
+        if new_selection != self.selected_atoms or getattr(self, "order_unknown", False):
             self.selected_atoms = new_selection
+            self.order_unknown = False
             self.update_ui_state()
 
     def update_ui_state(self):
         n = len(self.selected_atoms)
         self.lbl_selection.setText(f"Selected: {self.selected_atoms}")
+
+        if getattr(self, "order_unknown", False):
+            self.lbl_selection.setText(
+                f"Selected: {self.selected_atoms} -- the atom order cannot be "
+                "told from the bonds. Pick the atoms in order with the "
+                "measurement tool."
+            )
+            self.grp_params.setEnabled(False)
+            self.btn_ok.setEnabled(False)
+            self.lbl_type.setText("Type: -")
+            self.lbl_current.setText("Current Value: -")
+            return
 
         if n in [2, 3, 4]:
             self.grp_params.setEnabled(True)
@@ -251,7 +299,9 @@ class ScanDialog(QDialog):
             steps = int(self.edit_steps.text())
 
             if steps < 2:
-                QMessageBox.warning(self, "Invalid Input", "Steps must be >= 2.")
+                QMessageBox.warning(
+                    self, "Invalid Input", "Points must be 2 or more (start and end)."
+                )
                 return
 
             self.scan_params = {

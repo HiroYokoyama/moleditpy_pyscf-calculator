@@ -132,6 +132,22 @@ def classify_mo_data(mo_energy, mo_occ):
     return ("ROKS" if has_somo else "RHF"), energy, occ
 
 
+_CHK_MO_ENERGY_AB = "pyscf_calculator/mo_energy_ab"
+
+
+def rohf_alpha_beta_energies(mo_energy):
+    """[alpha, beta] orbital energies of a ROHF/ROKS result (PySCF tags them
+    on mo_energy as mo_ea / mo_eb), or None for any other reference."""
+    ea = getattr(mo_energy, "mo_ea", None)
+    eb = getattr(mo_energy, "mo_eb", None)
+    if ea is None or eb is None:
+        return None
+    ea, eb = np.asarray(ea, dtype=float), np.asarray(eb, dtype=float)
+    if ea.ndim != 1 or ea.shape != eb.shape:
+        return None
+    return [ea.tolist(), eb.tolist()]
+
+
 def _json_safe(obj):
     """obj with numpy values turned into plain Python and NaN/inf -> None."""
     if hasattr(obj, "tolist"):
@@ -202,6 +218,104 @@ def apply_symmetry_number(t_data, sigma, temperature):
         out[key] = (val - temperature * d_s, unit)
     out["sym_number"] = (sigma, out["sym_number"][1])
     return out
+
+
+# (dmu/dQ in e / sqrt(amu))^2 -> km/mol: N_A e^2 / (12 eps0 c^2 amu).
+_IR_AU_TO_KM_MOL = 974.8801
+
+
+def kabsch_align(coords, ref):
+    """coords moved rigidly (rotation + translation) onto ref, minimising
+    the RMSD. Both are (N, 3); energies and all internal coordinates are
+    unchanged."""
+    coords = np.asarray(coords, dtype=float)
+    ref = np.asarray(ref, dtype=float)
+    c0, r0 = coords.mean(axis=0), ref.mean(axis=0)
+    h = (coords - c0).T @ (ref - r0)
+    u, _, vt = np.linalg.svd(h)
+    d = np.sign(np.linalg.det(vt.T @ u.T)) or 1.0
+    rot = u @ np.diag([1.0, 1.0, d]) @ vt
+    return (coords - c0) @ rot + r0
+
+
+def dipole_derivatives(mf):
+    """Analytic dipole derivatives d mu_y / d R_Ax, shape (natm, 3, 3), in
+    e (atomic units), for RHF/RKS/UHF/UKS references in vacuum.
+
+    Uses the CPHF orbital response of mf.Hessian() (one extra CPHF solve);
+    the origin does not matter for the vibrational modes.
+    """
+    mol = mf.mol
+    hobj = mf.Hessian()
+    mo_energy, mo_coeff, mo_occ = mf.mo_energy, mf.mo_coeff, mf.mo_occ
+    h1ao = hobj.make_h1(mo_coeff, mo_occ)
+    mo1, _ = hobj.solve_mo1(mo_energy, mo_coeff, mo_occ, h1ao)
+    with mol.with_common_orig((0.0, 0.0, 0.0)):
+        r_int = mol.intor("int1e_r", comp=3)
+        irp = mol.intor("int1e_irp", comp=9, hermi=0).reshape(3, 3, mol.nao, mol.nao)
+    if np.ndim(mo_occ) == 2:  # unrestricted: (alpha, beta)
+        coccs = [mo_coeff[s][:, mo_occ[s] > 0] for s in (0, 1)]
+        responses = [mo1[0], mo1[1]]
+        occ_factor = 1.0
+    else:
+        coccs = [mo_coeff[:, mo_occ > 0]]
+        responses = [mo1]
+        occ_factor = 2.0
+    dm = sum(occ_factor * c @ c.T for c in coccs)
+    charges = mol.atom_charges()
+    out = np.zeros((mol.natm, 3, 3))
+    for atom, (_, _, p0, p1) in enumerate(mol.aoslice_by_atom()):
+        term = np.eye(3) * charges[atom]
+        for cocc, resp in zip(coccs, responses):
+            term -= 2.0 * occ_factor * np.einsum(
+                "xpi,qi,ypq->xy", resp[atom], cocc, r_int
+            )
+        # basis functions on the moving atom: -<d_x p| r_y |q> twice, with
+        # irp[y, x, q, p] = <q| r_y d_x |p>
+        term += 2.0 * np.einsum("yxqp,pq->xy", irp[:, :, :, p0:p1], dm[p0:p1])
+        out[atom] = term
+    return out
+
+
+def ir_intensities(dip_deriv, norm_mode):
+    """IR intensities (km/mol) of the normal modes from Cartesian dipole
+    derivatives (natm, 3, 3) and PySCF's norm_mode (nmode, natm, 3), which
+    is dR/dQ in Bohr / sqrt(amu)."""
+    dmu_dq = np.einsum("axy,iax->iy", np.asarray(dip_deriv), np.asarray(norm_mode))
+    return _IR_AU_TO_KM_MOL * np.einsum("iy,iy->i", dmu_dq, dmu_dq)
+
+
+_CUBE_MARGIN_BOHR = 5.0
+_CUBE_SPACING_BOHR = 0.125
+_CUBE_MIN_POINTS = 80
+_CUBE_MAX_POINTS = 120
+
+
+def cube_grid(mol):
+    """cubegen keyword arguments: a 5 Bohr margin (3 Bohr cut diffuse
+    orbitals and the density tail at the box faces) and about 0.125 Bohr
+    spacing (coarser grids lose the core density), clamped to 80-120 points
+    per axis so small molecules are not coarse and large ones stay
+    affordable. The same grid for every cube of
+    one molecule, so ESP can be mapped onto the density."""
+    try:
+        coords = np.asarray(mol.atom_coords(), dtype=float)
+    except (TypeError, ValueError, AttributeError):
+        coords = np.zeros((0, 3))
+    if coords.ndim != 2 or coords.shape[1:] != (3,) or len(coords) == 0:
+        coords = np.zeros((1, 3))
+    extent = coords.max(axis=0) - coords.min(axis=0) + 2.0 * _CUBE_MARGIN_BOHR
+    pts = np.clip(
+        np.ceil(extent / _CUBE_SPACING_BOHR).astype(int) + 1,
+        _CUBE_MIN_POINTS,
+        _CUBE_MAX_POINTS,
+    )
+    return {
+        "nx": int(pts[0]),
+        "ny": int(pts[1]),
+        "nz": int(pts[2]),
+        "margin": _CUBE_MARGIN_BOHR,
+    }
 
 
 def _flush_c_stdio():
@@ -501,11 +615,15 @@ class PySCFWorker(QThread):
     def _wants_numerical_hessian(self) -> bool:
         return str(self.config.get("hessian", "Analytic")).startswith("Numerical")
 
-    def _numerical_hessian_obj(self, mf, mol):
+    def _numerical_hessian_obj(self, mf, mol, dipoles=None):
         """PySCF's finite-difference Hessian (central differences of analytic
         gradients, 6 N gradient evaluations). Returns the same (natm, natm,
         3, 3) layout as the analytic one, and works wherever gradients do --
         solvent models and functionals without an analytic Hessian included.
+
+        When ``dipoles`` is a list, the dipole moment (a.u.) of every
+        displaced geometry is appended to it, in finite_diff's order (atom,
+        x, then + before -), so IR intensities come for free.
         """
         try:
             from pyscf.tools import finite_diff
@@ -517,7 +635,56 @@ class PySCFWorker(QThread):
             f"Numerical Hessian: {6 * mol.natm} gradient evaluations "
             "(central finite differences)...\n"
         )
-        return finite_diff.Hessian(mf.nuc_grad_method())
+        grid_level = getattr(getattr(mf, "grids", None), "level", None)
+        if isinstance(grid_level, int) and grid_level < 3:
+            self._log(
+                f"WARNING: DFT grid level {grid_level} is coarse for finite "
+                "differences; low frequencies may be noisy (level 3 or more "
+                "is recommended).\n"
+            )
+        scan = mf.nuc_grad_method().as_scanner()
+        base = getattr(scan, "base", None)
+        if base is not None:
+            # Differences of gradients over 1e-3 Bohr amplify SCF noise.
+            try:
+                if float(getattr(base, "conv_tol", 1e-9)) > 1e-10:
+                    base.conv_tol = 1e-10
+                tol_g = getattr(base, "conv_tol_grad", None)
+                if tol_g is None or float(tol_g) > 1e-6:
+                    base.conv_tol_grad = 1e-6
+            except (TypeError, ValueError, AttributeError) as exc:
+                logger.info("finite-difference SCF tolerance not tightened: %s", exc)
+        if dipoles is not None:
+            scan_cls = scan.__class__
+
+            class _DipoleRecorder(scan_cls):
+                def __call__(self, mol_or_geom, **kwargs):
+                    res = scan_cls.__call__(self, mol_or_geom, **kwargs)
+                    try:
+                        dipoles.append(
+                            np.asarray(
+                                self.base.dip_moment(
+                                    unit="au", verbose=0, origin=(0.0, 0.0, 0.0)
+                                ),
+                                dtype=float,
+                            )
+                        )
+                    except Exception as exc:  # noqa: BLE001 -- intensities are optional
+                        logger.info("dipole of a displaced geometry failed: %s", exc)
+                        dipoles.append(None)
+                    return res
+
+            scan.__class__ = _DipoleRecorder
+        return finite_diff.Hessian(scan)
+
+    @staticmethod
+    def _dipole_derivatives_from_fd(dipoles, natm, displacement):
+        """(natm, 3, 3) dipole derivatives from the dipoles recorded by
+        _numerical_hessian_obj, or None when any is missing."""
+        if len(dipoles) != 6 * natm or any(d is None for d in dipoles):
+            return None
+        d = np.asarray(dipoles, dtype=float).reshape(natm, 3, 2, 3)
+        return (d[:, :, 0, :] - d[:, :, 1, :]) / (2.0 * displacement)
 
     def _check_stationary(self, mf):
         """False (with a warning) when the gradient shows the geometry is not
@@ -824,6 +991,9 @@ class PySCFWorker(QThread):
 
         from pyscf import lib
 
+        # Process-wide: put back afterwards so the host's own PySCF use (or
+        # another plugin) does not lose its timing output.
+        saved_timer_level = lib.logger.TIMER_LEVEL
         lib.logger.TIMER_LEVEL = 0
 
         job_type = self.config.get("job_type", "Energy")
@@ -861,6 +1031,8 @@ class PySCFWorker(QThread):
                 self.error_signal.emit(str(e))
             else:
                 logger.info("Calculation stopped by user: %s", e)
+        finally:
+            lib.logger.TIMER_LEVEL = saved_timer_level
 
     def _build_molecule(self, stream):
         """(mol, header-stripped atom block), or None after reporting."""
@@ -904,7 +1076,42 @@ class PySCFWorker(QThread):
             )
         if mol.symmetry:
             self._log(f"Point-group symmetry: {mol.topgroup} (using {mol.groupname})\n")
+        self._apply_isotopes(mol, announce=True)
         return mol, clean_atom_str
+
+    def _isotope_nucprop(self, natm):
+        """PySCF nucprop ({1-based atom: {"mass": amu}}) from the config's
+        "isotope_masses" ({0-based atom index: amu})."""
+        raw = self.config.get("isotope_masses") or {}
+        nucprop = {}
+        for key, mass in dict(raw).items():
+            try:
+                idx, mass = int(key), float(mass)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= idx < natm and mass > 0:
+                nucprop[idx + 1] = {"mass": mass}
+        return nucprop
+
+    def _apply_isotopes(self, mol, announce=False):
+        """Isotope masses on mol (frequencies, thermochemistry)."""
+        try:
+            nucprop = self._isotope_nucprop(int(mol.natm))
+        except (TypeError, ValueError, AttributeError):
+            return mol
+        if not nucprop:
+            return mol
+        mol.nucprop = {**dict(getattr(mol, "nucprop", None) or {}), **nucprop}
+        if announce:
+            self._log(
+                "Isotope masses: "
+                + ", ".join(
+                    f"{mol.atom_symbol(i - 1)}{i} {p['mass']:.4f}"
+                    for i, p in sorted(nucprop.items())
+                )
+                + "\n"
+            )
+        return mol
 
     def _wants_broken_symmetry(self, method_name):
         """Break-symmetry guess applies: closed-shell-count UHF/UKS, asked for."""
@@ -984,69 +1191,228 @@ class PySCFWorker(QThread):
         if solvent != "None (Vacuum)":
             header.append(f"# Solvent: {solvent} (eps={eps_value})")
 
-        body = [
-            "",
-            f"from pyscf import gto, lib, {'dft' if 'KS' in method_name else 'scf'}",
-            *([f"lib.num_threads({int(n_threads)})"] if n_threads > 0 else []),
-            f"mol = gto.M(atom={clean_atom_str!r}, ",
-            f"    basis={cfg.get('basis', 'sto-3g')!r}, ",
-            *(
-                [f"    ecp={ecp_for_basis(cfg.get('basis', 'sto-3g'))!r}, "]
-                if ecp_for_basis(cfg.get("basis", "sto-3g"))
-                else []
-            ),
-            f"    charge={cfg.get('charge', 0)}, ",
-            f"    spin={spin_2s}, ",
-            f"    max_memory={cfg.get('memory', 4000)}, ",
-        ]
-        if getattr(mol, "symmetry", False):
-            body.append("    symmetry=True, ")
-        body.append("    verbose=4)")
-        if "KS" in method_name:
-            grid_level = cfg.get("grid_level", 3)
-            body += [
-                f"mf = dft.{method_name}(mol)",
-                f"mf.xc = {resolve_xc(functional)!r}",
-                f"mf.grids.level = {grid_level}",
-            ]
-            if grid_level >= 4:
-                body.append("mf.grids.prune = False")
-        else:
-            body.append(f"mf = scf.{method_name}(mol)")
-        if self._dispersion():
-            body.append(f"mf.disp = '{self._dispersion()}'")
-        body.append(f"mf.max_cycle = {cfg.get('max_cycle', 100)}")
-        try:
-            body.append(f"mf.conv_tol = {float(cfg.get('conv_tol', '1e-9'))}")
-        except (TypeError, ValueError):
-            logger.warning("conv_tol %r is not a number", cfg.get("conv_tol"))
-        if solvent != "None (Vacuum)":
-            body += ["mf = mf.ddCOSMO()", f"mf.with_solvent.eps = {eps_value}"]
-        if self._wants_broken_symmetry(method_name):
-            body += [
-                "import numpy as np",
-                "dm0 = np.array(mf.get_init_guess(key='minao'), copy=True)",
-                "ao_start, ao_end = mol.aoslice_by_atom()[0][2:4]",
-                "dm0[1, ao_start:ao_end, ao_start:ao_end] = 0.0",
-                "mf.kernel(dm0=dm0)",
-            ]
-        else:
-            body.append("mf.kernel()")
-        if "TDDFT" in job_type:
-            body += [
-                "",
-                "# TDDFT Calculation",
-                "from pyscf import tdscf",
-                f"td = tdscf.TDDFT(mf) if 'KS' in '{method_name}' else tdscf.TDHF(mf)",
-                f"td.nstates = {cfg.get('nstates', 10)}",
-                "td.verbose = 4",
-                "td.kernel()",
-            ]
+        body = self._input_script_body(
+            clean_atom_str, method_name, functional, mol, n_threads, eps_value
+        )
         with open(
             os.path.join(self.out_dir, "pyscf_input.py"), "w", encoding="utf-8"
         ) as f:
             header = [line.replace("\r", "\\r").replace("\n", "\\n") for line in header]
             f.write("\n".join(header + body) + "\n")
+
+    def _input_script_body(
+        self, clean_atom_str, method_name, functional, mol, n_threads, eps_value
+    ):
+        """Lines of a standalone script that reproduces the whole job:
+        the SCF setup, then the optimization, frequencies/thermochemistry,
+        TDDFT or scan that the plugin ran, with the same settings."""
+        cfg = self.config
+        job_type = str(cfg.get("job_type", ""))
+        basis = cfg.get("basis", "sto-3g")
+        ecp = ecp_for_basis(basis)
+        solvent = cfg.get("solvent", "None (Vacuum)")
+        use_solvent = solvent != "None (Vacuum)"
+        try:
+            conv_tol = float(cfg.get("conv_tol", "1e-9"))
+        except (TypeError, ValueError):
+            logger.warning("conv_tol %r is not a number", cfg.get("conv_tol"))
+            conv_tol = None
+        is_ks = "KS" in method_name
+        nucprop = self._isotope_nucprop(int(getattr(mol, "natm", 0) or 0))
+
+        b = [
+            "",
+            "import numpy as np",
+            "from pyscf import dft, gto, lib, scf",
+            *([f"lib.num_threads({int(n_threads)})"] if n_threads > 0 else []),
+            "",
+            f"ATOMS = {clean_atom_str!r}",
+            "",
+            "",
+            "def make_mol(atoms, symmetry=" + repr(bool(getattr(mol, "symmetry", False))) + "):",
+            "    mol = gto.M(",
+            "        atom=atoms,",
+            f"        basis={basis!r},",
+            *([f"        ecp={ecp!r},"] if ecp else []),
+            f"        charge={cfg.get('charge', 0)},",
+            f"        spin={self._parse_spin_2s()},",
+            f"        max_memory={cfg.get('memory', 4000)},",
+            "        symmetry=symmetry,",
+            "        verbose=4,",
+            "    )",
+            *([f"    mol.nucprop = {nucprop!r}  # isotope masses"] if nucprop else []),
+            "    return mol",
+            "",
+            "",
+            "def make_mf(mol):",
+        ]
+        if is_ks:
+            grid_level = cfg.get("grid_level", 3)
+            b += [
+                f"    mf = dft.{method_name}(mol)",
+                f"    mf.xc = {resolve_xc(functional)!r}",
+                f"    mf.grids.level = {grid_level}",
+            ]
+            if grid_level >= 4:
+                b.append("    mf.grids.prune = False")
+        else:
+            b.append(f"    mf = scf.{method_name}(mol)")
+        if self._dispersion():
+            b.append(f"    mf.disp = {self._dispersion()!r}")
+        if use_solvent:
+            b += [
+                "    mf = mf.ddCOSMO()",
+                f"    mf.with_solvent.eps = {eps_value}  # {solvent}",
+            ]
+        b.append(f"    mf.max_cycle = {cfg.get('max_cycle', 100)}")
+        if conv_tol is not None:
+            b.append(f"    mf.conv_tol = {conv_tol}")
+        b += ["    return mf", "", ""]
+        b.append("def run_scf(mf, dm0=None):")
+        if self._wants_broken_symmetry(method_name):
+            b += [
+                "    if dm0 is None:",
+                "        # broken-symmetry guess: beta density removed from atom 1",
+                "        dm0 = np.array(mf.get_init_guess(key='minao'), copy=True)",
+                "        a0, a1 = mf.mol.aoslice_by_atom()[0][2:4]",
+                "        dm0[1, a0:a1, a0:a1] = 0.0",
+            ]
+        b += [
+            "    mf.kernel(dm0=dm0)",
+            "    if not mf.converged:",
+            "        print('WARNING: SCF did not converge')",
+            "    return mf",
+            "",
+            "",
+            "mol = make_mol(ATOMS)",
+            "mf = make_mf(mol)",
+        ]
+
+        scan = cfg.get("scan_params") or {}
+        if "Scan" in job_type and scan:
+            b += self._input_script_scan(job_type, scan)
+            return b
+
+        b.append("run_scf(mf)")
+        if "Optimization" in job_type:
+            is_ts = "Transition State" in job_type or "TS Optimization" in job_type
+            b += [
+                "",
+                "# Geometry optimization (geomeTRIC)",
+                "from pyscf.geomopt.geometric_solver import kernel as optimize",
+                f"converged, mol = optimize(mf{', transition=True' if is_ts else ''})",
+                "print('Optimization converged:', converged)",
+                "print(mol.tostring(format='xyz'))",
+                "mf = make_mf(mol)",
+                "run_scf(mf)",
+            ]
+        if "Frequency" in job_type:
+            b += ["", "# Frequencies and thermochemistry", "from pyscf.hessian import thermo"]
+            if self._wants_numerical_hessian():
+                b += [
+                    "from pyscf.tools import finite_diff",
+                    "mf.conv_tol = min(mf.conv_tol, 1e-10)",
+                    "hessian = finite_diff.Hessian(mf.nuc_grad_method()).kernel()",
+                ]
+            else:
+                b.append("hessian = mf.Hessian().kernel()")
+            b += [
+                "freq = thermo.harmonic_analysis(mol, hessian)",
+                "print('Frequencies (cm-1):', freq['freq_wavenumber'])",
+                "td = thermo.thermo(",
+                "    mf,",
+                "    freq['freq_au'],",
+                f"    temperature={float(cfg.get('temperature', 298.15))},",
+                f"    pressure={float(cfg.get('pressure', 101325))},",
+                ")",
+                "thermo.dump_thermo(mol, td)",
+            ]
+        if "TDDFT" in job_type:
+            b += [
+                "",
+                "# TDDFT / TDHF",
+                "from pyscf import tdscf",
+                f"td = tdscf.{'TDDFT' if is_ks else 'TDHF'}(mf)",
+                f"td.nstates = {cfg.get('nstates', 10)}",
+                "td.verbose = 4",
+                "td.kernel()",
+            ]
+        return b
+
+    def _input_script_scan(self, job_type, scan):
+        """Script lines for a rigid (RDKit-driven) or relaxed (geomeTRIC
+        constraint) scan, the way the plugin runs them."""
+        stype = scan.get("type", "Dist")
+        atoms = [int(a) for a in scan.get("atoms", [])]
+        start, end = float(scan.get("start", 0.0)), float(scan.get("end", 0.0))
+        steps = int(scan.get("steps", 2))
+        b = [
+            "",
+            (
+                f"# {stype} scan over atoms {[a + 1 for a in atoms]} (1-based), "
+                f"{steps} points from {start} to {end}"
+            ),
+            f"SCAN_ATOMS = {atoms!r}  # 0-based",
+            f"SCAN_VALUES = np.linspace({start!r}, {end!r}, {steps})",
+            "energies = []",
+        ]
+        if "Relaxed" in job_type:
+            g_type = {"Angle": "angle", "Dihedral": "dihedral"}.get(stype, "distance")
+            b += [
+                "from pyscf.geomopt.geometric_solver import kernel as optimize",
+                "run_scf(mf)",
+                "dm = mf.make_rdm1()",
+                "for i, val in enumerate(SCAN_VALUES):",
+                "    with open(f'constraints_step_{i}.txt', 'w') as fh:",
+                (
+                    f"        fh.write('$set\\n{g_type} ' + ' '.join(str(a + 1) for a in SCAN_ATOMS)"
+                    " + f' {val:.6f}\\n')"
+                ),
+                "    mf = make_mf(mol)",
+                "    run_scf(mf, dm0=dm)",
+                "    converged, mol_opt = optimize(mf, constraints=f'constraints_step_{i}.txt')",
+                "    mf = make_mf(mol_opt)",
+                "    run_scf(mf, dm0=dm)",
+                "    dm = mf.make_rdm1()",
+                "    mol = mol_opt",
+                "    energies.append((val, mf.e_tot, converged and mf.converged))",
+            ]
+        else:
+            setter = {
+                "Angle": "rdMolTransforms.SetAngleDeg(conf, *SCAN_ATOMS, float(val))",
+                "Dihedral": "rdMolTransforms.SetDihedralDeg(conf, *SCAN_ATOMS, float(val))",
+            }.get(stype, "rdMolTransforms.SetBondLength(conf, *SCAN_ATOMS, float(val))")
+            b += [
+                "from rdkit import Chem",
+                "from rdkit.Chem import rdDetermineBonds, rdMolTransforms",
+                "",
+                "rd = Chem.RWMol(Chem.MolFromXYZBlock(",
+                "    f'{mol.natm}\\n\\n' + mol.tostring(format='xyz').split('\\n', 2)[2]",
+                "))",
+                "rdDetermineBonds.DetermineConnectivity(rd)",
+                "for a, b in zip(SCAN_ATOMS, SCAN_ATOMS[1:]):  # bonds the scan moves along",
+                "    if rd.GetBondBetweenAtoms(a, b) is None:",
+                "        rd.AddBond(a, b, Chem.BondType.SINGLE)",
+                "rd.UpdatePropertyCache(strict=False)",
+                "Chem.GetSymmSSSR(rd)",
+                "conf = rd.GetConformer()",
+                "dm = None",
+                "for val in SCAN_VALUES:",
+                f"    {setter}",
+                "    atoms = [(a.GetSymbol(), tuple(conf.GetAtomPosition(a.GetIdx())))",
+                "             for a in rd.GetAtoms()]",
+                "    mf = make_mf(make_mol(atoms, symmetry=False))",
+                "    run_scf(mf, dm0=dm)",
+                "    dm = mf.make_rdm1() if mf.converged else dm",
+                "    energies.append((val, mf.e_tot, mf.converged))",
+            ]
+        b += [
+            "",
+            "print('Scan results (value, energy in Hartree):')",
+            "for val, e, ok in energies:",
+            "    print(f'{val:12.4f} {e:18.10f} {\"\" if ok else \"NOT CONVERGED\"}')",
+        ]
+        return b
 
     def _run_scan_job(self, mol, mf, job_type):
         scan_params = self.config.get("scan_params")
@@ -1132,6 +1498,8 @@ class PySCFWorker(QThread):
                 "The final geometry is not a stationary point; energies, "
                 "frequencies and thermochemistry at it are not reliable.\n"
             )
+        mol_eq = self._align_to_start(mol_eq, getattr(mf, "mol", None))
+        self._apply_isotopes(mol_eq)
         coords = mol_eq.atom_coords(unit="Ang")
         xyz_lines = [f"{mol_eq.natm}", header]
         for i, c in enumerate(coords):
@@ -1140,6 +1508,31 @@ class PySCFWorker(QThread):
             )
         results["optimized_xyz"] = "\n".join(xyz_lines)
         return mol_eq
+
+    def _align_to_start(self, mol_eq, mol_start):
+        """mol_eq rigidly moved onto the starting geometry. Optimizers may
+        translate/rotate the structure (with point-group symmetry geomeTRIC
+        does), which would shift the molecule in the editor and misplace
+        cubes against it; internal coordinates and energies are unchanged."""
+        if mol_start is None:
+            return mol_eq
+        try:
+            start = np.asarray(mol_start.atom_coords(), dtype=float)
+            final = np.asarray(mol_eq.atom_coords(), dtype=float)
+            if (
+                start.ndim != 2
+                or start.shape[1:] != (3,)
+                or start.shape != final.shape
+                or len(final) < 2
+            ):
+                return mol_eq
+            aligned = kabsch_align(final, start)
+            if np.abs(aligned - final).max() < 1e-8:
+                return mol_eq
+            return mol_eq.set_geom_(aligned, unit="Bohr", inplace=False)
+        except (ValueError, TypeError, AttributeError, np.linalg.LinAlgError) as exc:
+            logger.info("optimized structure not aligned: %s", exc)
+            return mol_eq
 
     def _run_scf(self, mf, mol, method_name, dm0=None, force=False):
         """The job's SCF (skipped if already run), broken-symmetry guess
@@ -1213,28 +1606,68 @@ class PySCFWorker(QThread):
 
     def _hessian(self, mf, mol):
         """Analytic or (by choice) finite-difference Hessian. Raises
-        _FrequencySkipped when a solvated job has no usable solvent Hessian."""
+        _FrequencySkipped when a solvated job has no usable solvent Hessian.
+
+        Also sets self._dip_deriv: Cartesian dipole derivatives for the IR
+        intensities, or None when they are not available."""
         self._check_stop()
+        self._dip_deriv = None
         if self._wants_numerical_hessian():
-            return self._numerical_hessian_obj(mf, mol).kernel()
+            dipoles = []
+            h_fd = self._numerical_hessian_obj(mf, mol, dipoles=dipoles)
+            hess = h_fd.kernel()
+            self._dip_deriv = self._dipole_derivatives_from_fd(
+                dipoles, mol.natm, float(getattr(h_fd, "displacement", 1e-3))
+            )
+            return hess
         h_obj = mf.Hessian()
         if not (self._use_solvent() or hasattr(mf, "with_solvent")):
-            return h_obj.kernel()
+            hess = h_obj.kernel()
+            self._check_stop()
+            self._dip_deriv = self._analytic_dipole_derivatives(mf)
+            return hess
         # Only a Hessian carrying the solvent response is acceptable --
         # never vacuum frequencies for a solvated structure. PySCF 2.14 has
         # one for PCM, but its ddCOSMO class fails inside kernel(), so it is
         # tried and a failure becomes a clean skip.
         if self._is_solvent_hessian(h_obj):
             try:
-                return h_obj.kernel()
+                hess = h_obj.kernel()
             except Exception as e_sh:  # noqa: BLE001 -- any failure means "unavailable"
                 logger.info("analytic solvent Hessian failed: %s", e_sh)
+            else:
+                # The vacuum orbital response is wrong in a solvent; only
+                # the finite-difference route gives solvated intensities.
+                self._log(
+                    "NOTE: IR intensities in a solvent need 'Hessian: "
+                    "Numerical'; only frequencies are reported.\n"
+                )
+                return hess
         self._log(
             "NOTE: Frequency analysis is skipped: no working analytic Hessian "
             "for this solvent model in this PySCF. Choose 'Hessian: Numerical' "
             "to compute it by finite differences.\n"
         )
         raise _FrequencySkipped("Frequency Analysis Skipped (Solvent Not Supported)")
+
+    def _analytic_dipole_derivatives(self, mf):
+        """dipole_derivatives(mf), or None (logged) when it cannot be done,
+        e.g. for ROHF/ROKS, which have no CPHF response here."""
+        name = type(mf).__name__
+        if "ROHF" in name or "ROKS" in name:
+            self._log(
+                "NOTE: IR intensities are not available for restricted "
+                "open-shell (ROHF/ROKS) references.\n"
+            )
+            return None
+        try:
+            return dipole_derivatives(mf)
+        except InterruptedError:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- intensities are optional
+            logger.info("dipole derivatives failed: %s", exc)
+            self._log(f"NOTE: IR intensities could not be computed ({exc}).\n")
+            return None
 
     def _use_solvent(self):
         return self.config.get("solvent", "None (Vacuum)") != "None (Vacuum)"
@@ -1283,7 +1716,13 @@ class PySCFWorker(QThread):
                 else:
                     freqs.append(float(f))
 
-            intensities = freq_res.get("infra_red_intensity")
+            intensities = None
+            dip_deriv = getattr(self, "_dip_deriv", None)
+            if dip_deriv is not None:
+                try:
+                    intensities = ir_intensities(dip_deriv, freq_res["norm_mode"])
+                except (ValueError, TypeError) as e_ir:
+                    logger.info("IR intensities skipped: %s", e_ir)
             results["freq_data"] = {
                 "freqs": freqs,
                 "modes": freq_res["norm_mode"].tolist(),
@@ -1294,6 +1733,12 @@ class PySCFWorker(QThread):
                     freqs, job_type, stationary
                 ),
                 "stationary": stationary,
+                # The geometry the modes belong to (Angstrom), so the
+                # animation does not run them on a different structure.
+                "coords_angstrom": np.asarray(
+                    mol.atom_coords(unit="Ang"), dtype=float
+                ).tolist(),
+                "symbols": [mol.atom_pure_symbol(i) for i in range(mol.natm)],
             }
             self._log("Frequency Analysis Completed.\n")
             if t_data:
@@ -1391,11 +1836,20 @@ class PySCFWorker(QThread):
         self._log("\n===== TDDFT Results =====\n")
         self._log(self._TDDFT_HEADER + "\n" + "-" * 45 + "\n")
         rows = []
+        n_nonpositive = 0
         for i, e_exc_tot in enumerate(energies_exc):
             exc_ev = exc_au[i] * _HARTREE_TO_EV
-            exc_nm = _HC_EV_NM / exc_ev if abs(exc_ev) > 1e-6 else float("inf")
+            # A zero or negative excitation energy has no wavelength: it
+            # means the ground state is unstable (a lower solution exists).
+            if exc_ev > 1e-6:
+                exc_nm = _HC_EV_NM / exc_ev
+                nm_txt = f"{exc_nm:<12.2f}"
+            else:
+                exc_nm = None
+                nm_txt = f"{'n/a':<12}"
+                n_nonpositive += 1
             osc = oscs[i] if i < len(oscs) else 0.0
-            self._log(f"{i + 1:<6} {exc_ev:<12.4f} {exc_nm:<12.2f} {osc:<10.4f}\n")
+            self._log(f"{i + 1:<6} {exc_ev:<12.4f} {nm_txt} {osc:<10.4f}\n")
             rows.append(
                 {
                     "state": i + 1,
@@ -1406,6 +1860,14 @@ class PySCFWorker(QThread):
                 }
             )
         self._log("-" * 45 + "\n")
+        if n_nonpositive:
+            self._log(
+                f"WARNING: {n_nonpositive} excitation energ"
+                f"{'y is' if n_nonpositive == 1 else 'ies are'} zero or negative. "
+                "The SCF ground state is unstable (a lower-energy solution "
+                "exists, e.g. broken symmetry or another spin state); these "
+                "excited states are not physical.\n"
+            )
         return rows
 
     def _save_tddft(self, rows):
@@ -1416,7 +1878,12 @@ class PySCFWorker(QThread):
                 f.write(self._TDDFT_HEADER + "\n" + "-" * 45 + "\n")
                 f.writelines(
                     f"{r['state']:<6} {r['excitation_energy_ev']:<12.4f} "
-                    f"{r['wavelength_nm']:<12.2f} {r['oscillator_strength']:<10.4f}\n"
+                    + (
+                        f"{r['wavelength_nm']:<12.2f}"
+                        if r["wavelength_nm"] is not None
+                        else f"{'n/a':<12}"
+                    )
+                    + f" {r['oscillator_strength']:<10.4f}\n"
                     for r in rows
                 )
             self._log(f"TDDFT results saved to: {res_file}\n")
@@ -1441,6 +1908,12 @@ class PySCFWorker(QThread):
             chkfile.dump_scf(
                 mf.mol, chk_path, mf.e_tot, mf.mo_energy, mf.mo_coeff, mf.mo_occ
             )
+            # dump_scf drops the ROHF alpha/beta energies tagged on mo_energy
+            ab = rohf_alpha_beta_energies(mf.mo_energy)
+            if ab is not None:
+                from pyscf import lib as _lib
+
+                _lib.chkfile.dump(chk_path, _CHK_MO_ENERGY_AB, np.asarray(ab))
         except Exception as exc:  # noqa: BLE001 -- the in-memory result stands
             logger.warning("checkpoint not rewritten: %s", exc)
 
@@ -1458,6 +1931,10 @@ class PySCFWorker(QThread):
             self._dump_reference_chk(mf, chk_path)
         # Same classification LoadWorker applies to the checkpoint.
         scf_type, mo_energy, mo_occ = classify_mo_data(mf.mo_energy, mf.mo_occ)
+        if scf_type == "ROKS":
+            ab = rohf_alpha_beta_energies(mf.mo_energy)
+            if ab is not None:
+                results["mo_energy_ab"] = ab
         results.update(
             {
                 "mo_energy": mo_energy,
@@ -1790,6 +2267,8 @@ class PySCFWorker(QThread):
                     step_mf, constraints=const_file, callback=self._check_stop
                 )
                 opt_conv = bool(opt_conv)
+                # Keep the trajectory in the editor's frame (no drift).
+                mol_eq = self._align_to_start(mol_eq, step_mol)
                 if not opt_conv:
                     self._log(
                         "  ** CONSTRAINED OPTIMIZATION NOT CONVERGED **: this "
@@ -2094,9 +2573,9 @@ class PropertyWorker(QThread):
         dm_a, dm_b = self._spin_density_matrices(mo_coeff, mo_occ)
         dm = dm_a + dm_b
         self._log(f"Generating ESP ({os.path.basename(f_esp)})...\n")
-        tools.cubegen.mep(mol, f_esp, dm)
+        tools.cubegen.mep(mol, f_esp, dm, **cube_grid(mol))
         self._log(f"Generating Density ({os.path.basename(f_dens)})...\n")
-        tools.cubegen.density(mol, f_dens, dm)
+        tools.cubegen.density(mol, f_dens, dm, **cube_grid(mol))
         return [f_esp, f_dens]
 
     def _make_spin_density(self, tools, mol, mo_coeff, mo_occ):
@@ -2108,7 +2587,7 @@ class PropertyWorker(QThread):
         dm_a, dm_b = self._spin_density_matrices(mo_coeff, mo_occ)
         f_spin = self._unique_path(os.path.join(self.out_dir, "spin_density.cube"))
         self._log(f"Generating Spin Density ({os.path.basename(f_spin)})...\n")
-        tools.cubegen.density(mol, f_spin, dm_a - dm_b)
+        tools.cubegen.density(mol, f_spin, dm_a - dm_b, **cube_grid(mol))
         return [f_spin]
 
     def _make_orbital(self, tools, mol, mo_coeff, mo_occ, task):
@@ -2150,7 +2629,7 @@ class PropertyWorker(QThread):
         self._log(
             f"Generating {os.path.basename(f_path)} (Index {idx}{spin_suffix})...\n"
         )
-        tools.cubegen.orbital(mol, f_path, coeff[:, idx])
+        tools.cubegen.orbital(mol, f_path, coeff[:, idx], **cube_grid(mol))
         return [f_path]
 
 
@@ -2228,13 +2707,22 @@ class LoadWorker(QThread):
         xyz_lines = [f"{mol.natm}", "Loaded from Checkpoint"]
         for i, c in enumerate(coords):
             xyz_lines.append(f"{mol.atom_symbol(i)} {c[0]:.6f} {c[1]:.6f} {c[2]:.6f}")
-        return {
+        out = {
             "mo_energy": mo_energy,
             "mo_occ": mo_occ,
             "scf_type": scf_type,
             "loaded_xyz": "\n".join(xyz_lines),
             "chkfile": self.chkfile,
         }
+        if scf_type == "ROKS":
+            try:
+                ab = lib.chkfile.load(self.chkfile, _CHK_MO_ENERGY_AB)
+            except (KeyError, OSError, ValueError) as exc:
+                logger.info("no ROHF alpha/beta energies in checkpoint: %s", exc)
+                ab = None
+            if ab is not None and np.ndim(ab) == 2 and len(ab) == 2:
+                out["mo_energy_ab"] = np.asarray(ab, dtype=float).tolist()
+        return out
 
     @staticmethod
     def _read_json(path):

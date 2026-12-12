@@ -34,7 +34,12 @@ logger = logging.getLogger(__name__)
 # Local Imports
 try:
     from .scan_dialog import ScanDialog
-    from .utils import rdkit_to_xyz, scan_signature_matches
+    from .utils import (
+        hidden_hydrogen_count,
+        isotope_masses,
+        rdkit_to_xyz,
+        scan_signature_matches,
+    )
     from .worker import PySCFWorker
 except ImportError:
     PySCFWorker = None
@@ -44,6 +49,12 @@ except ImportError:
     def scan_signature_matches(params, mol):
         signature = params.get("molecule_signature")
         return signature is None or signature == Chem.MolToSmiles(mol)
+
+    def hidden_hydrogen_count(mol):
+        return 0
+
+    def isotope_masses(mol):
+        return {}
 
 
 class CalcTab(QWidget):
@@ -680,6 +691,8 @@ class CalcTab(QWidget):
 
         if not self._confirm_charge(self.context.current_molecule):
             return
+        if not self._confirm_hidden_hydrogens(self.context.current_molecule):
+            return
 
         config = {
             "job_type": job_type,
@@ -704,6 +717,8 @@ class CalcTab(QWidget):
             "solvent": self.solvent_combo.currentText(),
             "out_dir": os.path.abspath(final_out_dir),
             "plugin_version": getattr(self.parent_dialog, "version", "0.0.0"),
+            # Isotope labels (D, 13C, ...) change frequencies and thermo.
+            "isotope_masses": self._isotope_masses(self.context.current_molecule),
         }
 
         try:
@@ -775,6 +790,46 @@ class CalcTab(QWidget):
             f"formal charge {formal:+d}. Use Auto Detect or set the charge."
         )
         return False
+
+    def _confirm_hidden_hydrogens(self, mol):
+        """False when the user declines to run a structure whose hydrogens
+        exist only as H counts: the calculation sees atoms only, so it
+        would run on a molecule with those hydrogens missing."""
+        try:
+            n_h = int(hidden_hydrogen_count(mol))
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            return True
+        if n_h <= 0:
+            return True
+        reply = QMessageBox.question(
+            self,
+            "Hydrogens Missing",
+            f"The structure has {n_h} hydrogen atom{'s' if n_h != 1 else ''} "
+            "that are not placed in 3D (implicit hydrogens). The calculation "
+            "only sees placed atoms, so it would run without them.\n\n"
+            "Add hydrogens and generate 3D coordinates first, or run anyway?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            return True
+        self.log(
+            f"Not started: {n_h} hydrogen atom(s) are implicit. Add explicit "
+            "hydrogens (and 3D coordinates) first."
+        )
+        return False
+
+    def _isotope_masses(self, mol):
+        try:
+            masses = isotope_masses(mol)
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            logger.warning("isotope labels ignored: %s", exc)
+            return {}
+        if masses:
+            self.log(
+                "Isotope masses: "
+                + ", ".join(f"atom {i + 1}: {m:.4f} amu" for i, m in sorted(masses.items()))
+            )
+        return {str(i): float(m) for i, m in masses.items()}
 
     def stop_calculation(self):
         if getattr(self, "worker", None) is None or not self.worker.isRunning():

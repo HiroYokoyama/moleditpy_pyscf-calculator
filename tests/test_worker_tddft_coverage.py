@@ -254,11 +254,26 @@ class TestTddftResults(unittest.TestCase):
         for item in results["tddft_data"]:
             self.assertEqual(item["oscillator_strength"], 0.0)
 
-    def test_near_zero_excitation_gives_infinite_wavelength(self):
-        # e_ground == e_exc_tot -> exc_ev ~ 0 -> wavelength = inf
+    def test_near_zero_excitation_has_no_wavelength(self):
+        # e_ground == e_exc_tot -> exc_ev ~ 0 -> no wavelength, and a warning
         td = _make_td_obj([-1.0], oscs=[0.0])
-        _w, results, _out_dir, _ = _run(_base_config(), FakeMF(e_tot=-1.0), td)
-        self.assertEqual(results["tddft_data"][0]["wavelength_nm"], float("inf"))
+        w, results, _out_dir, _ = _run(_base_config(), FakeMF(e_tot=-1.0), td)
+        self.assertIsNone(results["tddft_data"][0]["wavelength_nm"])
+        all_logs = " ".join(str(c) for c in w.log_signal.emit.call_args_list)
+        self.assertIn("ground state is unstable", all_logs)
+
+    def test_negative_excitation_has_no_wavelength_and_files_are_written(self):
+        # a negative excitation energy (unstable reference) used to give a
+        # negative wavelength, and None crashed the text table writer
+        td = _make_td_obj([-1.1, -0.9], oscs=[0.0, 0.1])
+        td.e = np.array([-0.1, 0.1])
+        _w, results, out_dir, _ = _run(_base_config(), FakeMF(e_tot=-1.0), td)
+        rows = results["tddft_data"]
+        self.assertIsNone(rows[0]["wavelength_nm"])
+        self.assertGreater(rows[1]["wavelength_nm"], 0)
+        with open(os.path.join(out_dir, "tddft_results.txt"), encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("n/a", text)
 
     def test_text_and_json_files_written(self):
         td = _make_td_obj([-0.9], oscs=[0.1])

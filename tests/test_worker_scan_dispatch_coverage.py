@@ -618,7 +618,10 @@ class TestScanPointMF(unittest.TestCase):
         _install_geometric(mol_eq)
         fake_mf = FakeMF()
         _run(_base_config("Relaxed Scan", _DIST), fake_mf=fake_mf)
-        self.assertEqual(fake_mf.reset_with, [mol_eq] * 3)
+        # the optimized geometry, rigidly aligned back onto the step's frame
+        self.assertEqual(len(fake_mf.reset_with), 3)
+        for m in fake_mf.reset_with:
+            self.assertIn(m, (mol_eq, mol_eq.set_geom_.return_value))
 
     def test_open_shell_relaxed_scan_keeps_the_uhf_switch(self):
         mol_eq = _make_mol_eq()

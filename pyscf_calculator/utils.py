@@ -299,3 +299,84 @@ def _replace_molecule(context, new_mol, mark_modified):
                 logger.warning(
                     "Failed to restore dirty state in StateManager: %s", _e
                 )
+
+
+# Spin density is a difference of densities: its values are about ten
+# times smaller than an orbital's, so 0.04 shows next to nothing.
+_ISO_DEFAULT = 0.04
+_ISO_SPIN_DENSITY = 0.005
+
+
+def default_isovalue(path):
+    """Starting isovalue for a cube file, by what the file holds."""
+    name = os.path.basename(str(path)).lower()
+    if name.startswith("spin_density"):
+        return _ISO_SPIN_DENSITY
+    return _ISO_DEFAULT
+
+
+def hidden_hydrogen_count(mol):
+    """Hydrogens the molecule carries only as implicit/explicit H counts,
+    not as atoms. The calculation sees atoms only, so these would silently
+    turn the molecule into a radical."""
+    if mol is None:
+        return 0
+    total = 0
+    for atom in mol.GetAtoms():
+        try:
+            total += int(atom.GetTotalNumHs(includeNeighbors=False))
+        except (AttributeError, RuntimeError, TypeError):
+            continue
+    return total
+
+
+def isotope_masses(mol):
+    """{atom index: mass in amu} for atoms with an isotope label (e.g. D or
+    13C), for vibrational frequencies and thermochemistry."""
+    if mol is None:
+        return {}
+    table = Chem.GetPeriodicTable()
+    out = {}
+    for atom in mol.GetAtoms():
+        iso = int(atom.GetIsotope() or 0)
+        if iso <= 0:
+            continue
+        mass = float(table.GetMassForIsotope(atom.GetAtomicNum(), iso))
+        if mass > 0:
+            out[atom.GetIdx()] = mass
+    return out
+
+
+def order_scan_atoms(mol, atoms):
+    """Atoms of an unordered 3D selection in scan order, by bonds:
+    an angle as end-vertex-end, a dihedral as a bonded chain a-b-c-d.
+    Two atoms come back as given. None when the bonds do not fix a single
+    order (no bonds, a ring, a branch), so the caller can ask for the atoms
+    to be picked in order instead."""
+    atoms = [int(a) for a in atoms]
+    if len(atoms) == 2:
+        return atoms
+    if mol is None or len(atoms) not in (3, 4) or len(set(atoms)) != len(atoms):
+        return None
+
+    def bonded(i, j):
+        return mol.GetBondBetweenAtoms(int(i), int(j)) is not None
+
+    if len(atoms) == 3:
+        vertices = [
+            v for v in atoms if all(bonded(v, o) for o in atoms if o != v)
+        ]
+        if len(vertices) != 1:
+            return None
+        ends = [a for a in atoms if a != vertices[0]]
+        return [ends[0], vertices[0], ends[1]]
+
+    from itertools import permutations
+
+    chains = set()
+    for p in permutations(atoms):
+        if bonded(p[0], p[1]) and bonded(p[1], p[2]) and bonded(p[2], p[3]):
+            chains.add(min(p, p[::-1]))
+    if len(chains) != 1:
+        return None
+    return list(next(iter(chains)))

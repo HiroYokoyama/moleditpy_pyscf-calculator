@@ -1,4 +1,5 @@
 import csv
+import math
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -13,6 +14,17 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+
+def _wavelength_text(value):
+    """Table text for a wavelength: "n/a" when missing, infinite, zero or
+    negative (a non-positive excitation energy has no wavelength)."""
+    try:
+        nm = float(value)
+    except (TypeError, ValueError):
+        return "n/a"
+    if not math.isfinite(nm) or nm <= 0.0:
+        return "n/a"
+    return f"{nm:.2f}"
 
 class TddftTable(QDialog):
     def __init__(self, parent=None, results=None):
@@ -71,8 +83,7 @@ class TddftTable(QDialog):
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
             )
 
-            nm_val = row.get("wavelength_nm", 0.0)
-            nm_txt = f"{nm_val:.2f}" if nm_val != float("inf") else "inf"
+            nm_txt = _wavelength_text(row.get("wavelength_nm"))
             nm_item = QTableWidgetItem(nm_txt)
             nm_item.setTextAlignment(
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter

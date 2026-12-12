@@ -51,7 +51,7 @@ def _teardown(action, what):
 try:
     from .energy_diag import EnergyDiagramDialog
     from .scan_results import ScanResultDialog
-    from .utils import read_xyz_frames, update_molecule_from_xyz
+    from .utils import default_isovalue, read_xyz_frames, update_molecule_from_xyz
     from .vis import CubeVisualizer, MappedVisualizer
     from .worker import LoadWorker, PropertyWorker
 except ImportError:
@@ -63,6 +63,7 @@ except ImportError:
     EnergyDiagramDialog = None
     update_molecule_from_xyz = None
     read_xyz_frames = None
+    default_isovalue = None
 
 try:
     from .freq_vis import FreqVisualizer
@@ -512,6 +513,8 @@ class VisTab(QWidget):
                 "occupations": result_data["mo_occ"],
                 "type": result_data.get("scf_type", "RHF"),
             }
+            if result_data.get("mo_energy_ab"):
+                self.mo_data["energies_ab"] = result_data["mo_energy_ab"]
             self.btn_show_diagram.setEnabled(True)
             self.btn_run_analysis.setEnabled(True)
 
@@ -680,6 +683,8 @@ class VisTab(QWidget):
                         self.freq_data["modes"],
                         intensities=self.freq_data.get("intensities", None),
                         context=self.context,
+                        job_coords=self.freq_data.get("coords_angstrom"),
+                        job_symbols=self.freq_data.get("symbols"),
                     )
 
                     mw = self.context.get_main_window()
@@ -1172,7 +1177,9 @@ class VisTab(QWidget):
                 if new_max <= 0:
                     new_max = 1.0
                 self.iso_spin.setRange(0.0001, new_max)
-                self.iso_spin.setValue(0.04)
+                self.iso_spin.setValue(
+                    default_isovalue(path) if default_isovalue is not None else 0.04
+                )
             finally:
                 self.iso_spin.blockSignals(False)
             self.update_visualization()

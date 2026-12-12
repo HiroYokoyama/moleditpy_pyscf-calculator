@@ -77,6 +77,11 @@ class EnergyDiagramDialog(QDialog):
 
         self.data = mo_data
         self.is_uhf = self.data["type"] == "UHF"
+        # ROHF/ROKS: one set of spatial orbitals, but the single-column
+        # energies are Roothaan's canonicalisation, not ionisation-like
+        # orbital energies (the SOMO sits between alpha and beta values).
+        # With the alpha/beta energies available, draw two columns.
+        self.roks_split = False
 
         # Extract energy levels
         self.energies = self.data["energies"]
@@ -104,6 +109,15 @@ class EnergyDiagramDialog(QDialog):
                 self.energies_b = []
                 self.occ_a = safe_occ(self.occupations)
                 self.occ_b = []
+        elif self._roks_alpha_beta():
+            ea, eb = self.data["energies_ab"]
+            occ = safe_occ(self.occupations)
+            self.energies_a = [float(x) for x in ea]
+            self.energies_b = [float(x) for x in eb]
+            self.occ_a = [1.0 if o > 0.5 else 0.0 for o in occ]
+            self.occ_b = [1.0 if o > 1.5 else 0.0 for o in occ]
+            self.is_uhf = True  # two-column drawing
+            self.roks_split = True
         else:
             # RHF
             self.energies_a = self.energies
@@ -153,6 +167,24 @@ class EnergyDiagramDialog(QDialog):
 
         self.current_min = gap_center - target_span / 2.0
         self.current_max = gap_center + target_span / 2.0
+
+    def _roks_alpha_beta(self):
+        """True for ROKS data with usable alpha/beta orbital energies."""
+        if self.data.get("type") != "ROKS":
+            return False
+        ab = self.data.get("energies_ab")
+        occ = self.data.get("occupations")
+        try:
+            n = len(occ)
+            return (
+                ab is not None
+                and len(ab) == 2
+                and len(ab[0]) == n
+                and len(ab[1]) == n
+                and not isinstance(occ[0], (list, tuple))
+            )
+        except (TypeError, IndexError):
+            return False
 
     def wheelEvent(self, event):
         # Optimized Pan Logic for Trackpads
@@ -697,7 +729,7 @@ class EnergyDiagramDialog(QDialog):
                     # 1. ROKS SOMO Special Case
                     is_roks_somo = (not self.is_uhf) and (abs(occ_val - 1.0) < 0.1)
 
-                    if is_roks_somo:
+                    if is_roks_somo or (self.roks_split and is_somo):
                         label_txt = "SOMO"
                     elif i_orig <= homo_idx:
                         diff = homo_idx - i_orig
@@ -728,7 +760,8 @@ class EnergyDiagramDialog(QDialog):
                     gen_label = label_txt if label_txt else f"MO_{i_orig + 1}"
 
                     spin_suffix = ""
-                    if self.is_uhf:
+                    # ROKS columns share the spatial orbitals: one cube.
+                    if self.is_uhf and not self.roks_split:
                         spin_suffix = "_A" if is_alpha_col else "_B"
 
                     self.hit_zones.append((r, i_orig, gen_label, spin_suffix))
