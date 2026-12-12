@@ -39,6 +39,23 @@ def initialize(context):
     def load_project_state(data):
         PLUGIN_SETTINGS.clear()
         PLUGIN_SETTINGS.update(data)
+        # An open dialog would otherwise keep showing the previous project's
+        # settings, and the next save would write them over the loaded ones.
+        dlg = context.get_window("dialog")
+        if dlg is None or not hasattr(dlg, "load_settings"):
+            return
+        try:
+            worker = getattr(getattr(dlg, "calc_tab", None), "worker", None)
+            if worker is not None:
+                if hasattr(dlg, "log"):
+                    dlg.log(
+                        "Project loaded while a calculation is running; "
+                        "its settings apply after you reopen this dialog."
+                    )
+                return
+            dlg.load_settings()
+        except RuntimeError:  # the dialog's widgets are already gone
+            pass
 
     context.register_save_handler(save_project_state)
     context.register_load_handler(load_project_state)

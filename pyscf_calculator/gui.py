@@ -87,16 +87,55 @@ def _read_fields(calc_tab, keys=None):
     }
 
 
+def _same_value(kind, wanted, got):
+    try:
+        if kind == "int":
+            return int(wanted) == int(got)
+        if kind == "float":
+            return abs(float(wanted) - float(got)) <= 1e-9 * max(1.0, abs(float(wanted)))
+        if kind == "bool":
+            return bool(wanted) == bool(got)
+    except (TypeError, ValueError):
+        return False
+    return str(wanted) == str(got)
+
+
 def _write_fields(calc_tab, values):
     """Apply every known key present in values; a malformed stored value
-    is logged and skipped instead of aborting the whole restore."""
+    is logged and skipped instead of aborting the whole restore.
+
+    Returns [(key, stored value, value now shown)] for every setting that
+    did not come back as stored: a combo silently keeps its old choice for
+    an option it does not have (renamed or removed), and a spin box clamps
+    to its range, so a restored job could otherwise run with different
+    settings than the ones saved."""
+    mismatches = []
     for key, attr, kind, _ in _FIELDS:
         if key not in values:
             continue
+        widget = getattr(calc_tab, attr)
         try:
-            _SETTERS[kind](getattr(calc_tab, attr), values[key])
+            _SETTERS[kind](widget, values[key])
         except (TypeError, ValueError) as exc:
             logger.warning("ignoring stored %s=%r: %s", key, values[key], exc)
+        try:
+            shown = _GETTERS[kind](widget)
+        except (TypeError, ValueError, AttributeError, RuntimeError):
+            continue
+        if not _same_value(kind, values[key], shown):
+            mismatches.append((key, values[key], shown))
+    return mismatches
+
+
+def _mismatch_message(mismatches, source):
+    lines = [
+        f"  {key}: saved {wanted!r}, using {got!r}" for key, wanted, got in mismatches
+    ]
+    return (
+        f"WARNING: {len(mismatches)} {source} setting"
+        f"{'s' if len(mismatches) != 1 else ''} could not be restored as saved "
+        "(option no longer available or out of range):\n" + "\n".join(lines)
+    )
 
 
 def _defaults_path():
@@ -365,7 +404,9 @@ class PySCFDialog(QDialog):
 
         if getattr(self, "calc_tab", None) is None:
             return
-        _write_fields(self.calc_tab, defaults)
+        bad = _write_fields(self.calc_tab, defaults)
+        if bad:
+            self.log(_mismatch_message(bad, "default"))
         self.calc_tab.out_dir_edit.setText(str(defaults["root_path"]))
         if defaults.get("scan_params"):
             self.calc_tab.scan_params = defaults["scan_params"]
@@ -379,7 +420,9 @@ class PySCFDialog(QDialog):
 
         s = self.settings
         if getattr(self, "calc_tab", None) is not None:
-            _write_fields(self.calc_tab, s)
+            bad = _write_fields(self.calc_tab, s)
+            if bad:
+                self.log(_mismatch_message(bad, "saved"))
             if "out_dir" in s:
                 self.calc_tab.out_dir_edit.setText(s["out_dir"])
             if "scan_params" in s:

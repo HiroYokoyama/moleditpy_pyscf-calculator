@@ -41,8 +41,40 @@ except ImportError:
     HAS_PIL = False
 
 
+def _kabsch_rotation(coords, ref):
+    """Rotation matrix R (3x3) and centroids so that
+    (coords - c0) @ R + r0 best overlays ref."""
+    c0, r0 = coords.mean(axis=0), ref.mean(axis=0)
+    h = (coords - c0).T @ (ref - r0)
+    u, _, vt = np.linalg.svd(h)
+    d = np.sign(np.linalg.det(vt.T @ u.T)) or 1.0
+    return u @ np.diag([1.0, 1.0, d]) @ vt, c0, r0
+
+
+def normalize_modes(modes):
+    """Each mode scaled so its largest atomic displacement is 1 (Angstrom
+    at amplitude 1). PySCF's mass-weighted norm_mode makes heavy-atom
+    modes nearly invisible and hydrogen modes huge at the same amplitude."""
+    modes = np.array(modes, dtype=float)
+    if modes.ndim != 3 or modes.size == 0:
+        return modes
+    peak = np.linalg.norm(modes, axis=2).max(axis=1)
+    peak[peak <= 0.0] = 1.0
+    return modes / peak[:, None, None]
+
+
 class FreqVisualizer(QWidget):
-    def __init__(self, main_window, mol, freqs, modes, intensities=None, context=None):
+    def __init__(
+        self,
+        main_window,
+        mol,
+        freqs,
+        modes,
+        intensities=None,
+        context=None,
+        job_coords=None,
+        job_symbols=None,
+    ):
         super().__init__()
         self.mw = main_window
         self.context = context
@@ -69,9 +101,9 @@ class FreqVisualizer(QWidget):
             self.freqs.append(float(f))
 
         self.modes = np.array(modes)  # NumPy array of mode vectors (Mode x N_atoms x 3)
-        self.intensities = intensities  # List of intensities (optional)
+        self.intensities = self._clean_intensities(intensities, len(self.freqs))
 
-        # Store original coordinates as NumPy array
+        # Editor coordinates, restored on cleanup
         self.base_coords = self.mol.GetConformer().GetPositions()
         if not np.isfinite(self.freqs).all():
             raise ValueError("Vibrational frequencies must be finite numbers.")
@@ -81,6 +113,12 @@ class FreqVisualizer(QWidget):
                 raise ValueError(
                     "Vibrational modes must match the frequencies and molecule, with finite 3D vectors."
                 )
+        # The geometry the modes were computed at: the animation runs there
+        # (overlaid on the editor's frame), not on whatever the editor holds.
+        self.rest_coords, self.geometry_note = self._job_geometry(
+            job_coords, job_symbols
+        )
+        self.modes = normalize_modes(self.modes)
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.animate_frame)
@@ -91,23 +129,94 @@ class FreqVisualizer(QWidget):
         self.init_ui()
         self.populate_list()
 
+    @staticmethod
+    def _clean_intensities(intensities, n_freqs):
+        """Intensities as floats (None kept for missing values), or None
+        when absent or of the wrong length."""
+        if intensities is None:
+            return None
+        try:
+            vals = [None if v is None else float(v) for v in intensities]
+        except (TypeError, ValueError):
+            return None
+        if len(vals) != n_freqs or all(v is None for v in vals):
+            return None
+        return [v if v is None or np.isfinite(v) else None for v in vals]
+
+    def _job_symbols_match(self, job_symbols):
+        if job_symbols is None:
+            return True
+        try:
+            mine = [a.GetSymbol() for a in self.mol.GetAtoms()]
+        except (AttributeError, RuntimeError):
+            return True
+        return [str(s).capitalize() for s in job_symbols] == mine
+
+    def _job_geometry(self, job_coords, job_symbols):
+        """(rest coordinates for the animation, note or None). The job's
+        geometry is overlaid on the editor's frame and the modes rotated
+        with it; without one the editor coordinates are used."""
+        base = np.asarray(self.base_coords, dtype=float)
+        if job_coords is None:
+            return base.copy(), None
+        try:
+            job = np.asarray(job_coords, dtype=float)
+        except (TypeError, ValueError):
+            return base.copy(), None
+        if job.shape != base.shape or not np.isfinite(job).all():
+            return base.copy(), None
+        if not self._job_symbols_match(job_symbols):
+            return base.copy(), None
+        rot, c0, r0 = _kabsch_rotation(job, base)
+        aligned = (job - c0) @ rot + r0
+        if self.modes.ndim == 3 and self.modes.size:
+            self.modes = self.modes @ rot
+        rmsd = float(np.sqrt(((aligned - base) ** 2).sum(axis=1).mean()))
+        note = None
+        if rmsd > 0.05:
+            note = (
+                f"The structure in the editor differs from the calculated one "
+                f"(RMSD {rmsd:.2f} \u00c5); modes are shown on the calculated "
+                "geometry."
+            )
+        return aligned, note
+
     def init_ui(self):
         layout = QVBoxLayout(self)
+
+        if self.geometry_note:
+            note = QLabel(self.geometry_note)
+            note.setWordWrap(True)
+            layout.addWidget(note)
 
         # List
         layout.addWidget(QLabel("Vibrational Modes:"))
         self.list_freq = QTreeWidget()
-        self.list_freq.setColumnCount(2)  # Changed to 2
-        self.list_freq.setHeaderLabels(["Mode", "Freq (cm⁻¹)"])  # Removed Intensity
+        if self.intensities is not None:
+            self.list_freq.setColumnCount(3)
+            self.list_freq.setHeaderLabels(
+                ["Mode", "Freq (cm⁻¹)", "IR Int. (km/mol)"]
+            )
+        else:
+            self.list_freq.setColumnCount(2)
+            self.list_freq.setHeaderLabels(["Mode", "Freq (cm⁻¹)"])
         self.list_freq.header().setSectionResizeMode(
             0, QHeaderView.ResizeMode.ResizeToContents
         )
         self.list_freq.currentItemChanged.connect(self.on_freq_selected)
         layout.addWidget(self.list_freq)
 
+        btn_row = QHBoxLayout()
         self.btn_select_none = QPushButton("Select None")
         self.btn_select_none.clicked.connect(self.select_none)
-        layout.addWidget(self.btn_select_none)
+        btn_row.addWidget(self.btn_select_none)
+        self.btn_spectrum = QPushButton("IR Spectrum...")
+        self.btn_spectrum.clicked.connect(self.show_spectrum)
+        self.btn_spectrum.setEnabled(self.intensities is not None)
+        if self.intensities is None:
+            self.btn_spectrum.setToolTip("No IR intensities for this calculation.")
+        btn_row.addWidget(self.btn_spectrum)
+        layout.addLayout(btn_row)
 
         # Controls
         ctrl_group = QGroupBox("Animation Controls")
@@ -123,7 +232,7 @@ class FreqVisualizer(QWidget):
         vec_layout.addWidget(QLabel("Scale:"))
         self.spin_scale = QDoubleSpinBox()
         self.spin_scale.setRange(0.1, 50.0)
-        self.spin_scale.setValue(2.0)  # Default to 2.0 as requested
+        self.spin_scale.setValue(1.0)  # modes are normalised to 1 Angstrom
         self.spin_scale.valueChanged.connect(self.on_scale_changed)
         vec_layout.addWidget(self.spin_scale)
         c_layout.addLayout(vec_layout)
@@ -155,12 +264,12 @@ class FreqVisualizer(QWidget):
         self.spin_fps.valueChanged.connect(self._update_timer_interval)
         anim_layout.addWidget(self.spin_fps)
 
-        anim_layout.addWidget(QLabel("Amplitude:"))
+        anim_layout.addWidget(QLabel("Amplitude (Å):"))
         self.spin_amp = QDoubleSpinBox()
         self.spin_amp.setRange(0.01, 10.0)
         self.spin_amp.setSingleStep(0.01)
         self.spin_amp.setDecimals(2)
-        self.spin_amp.setValue(1.0)
+        self.spin_amp.setValue(0.5)  # largest atomic displacement
         anim_layout.addWidget(self.spin_amp)
 
         c_layout.addLayout(anim_layout)
@@ -190,6 +299,10 @@ class FreqVisualizer(QWidget):
 
             item.setTextAlignment(0, Qt.AlignmentFlag.AlignCenter)
             item.setTextAlignment(1, Qt.AlignmentFlag.AlignCenter)
+            if self.intensities is not None:
+                val = self.intensities[i]
+                item.setText(2, "n/a" if val is None else f"{val:.1f}")
+                item.setTextAlignment(2, Qt.AlignmentFlag.AlignCenter)
             self.list_freq.addTopLevelItem(item)
 
     def on_scale_changed(self):
@@ -214,7 +327,7 @@ class FreqVisualizer(QWidget):
             self.timer.stop()
             self.btn_play.setText("Play")
 
-        self.reset_geometry()
+        self.reset_geometry(coords=self.base_coords)
         self.update_vectors()
         QApplication.processEvents()
 
@@ -263,9 +376,9 @@ class FreqVisualizer(QWidget):
         dlg = SpectrumDialog(scaled_freqs, safe_ints, parent=self)
         dlg.exec()
 
-    def reset_geometry(self):
+    def reset_geometry(self, coords=None):
         conf = self.mol.GetConformer()
-        conf.SetPositions(self.base_coords)
+        conf.SetPositions(self.rest_coords if coords is None else coords)
 
         # Redraw once
         if self.context:
@@ -330,7 +443,7 @@ class FreqVisualizer(QWidget):
         scale = self.spin_scale.value()  # This is vector scale
 
         # Prepare data for pyvista
-        coords = np.array(self.base_coords)
+        coords = np.array(self.rest_coords)
         vectors = np.array(mode)
 
         # Add Arrows
@@ -377,7 +490,7 @@ class FreqVisualizer(QWidget):
         try:
             conf = self.mol.GetConformer()
             # Vectorized position update: Coords + Mode * sin(phase) * Amplitude
-            new_pos = self.base_coords + mode * factor
+            new_pos = self.rest_coords + mode * factor
             conf.SetPositions(new_pos)
 
             if self.context:
@@ -470,7 +583,7 @@ class FreqVisualizer(QWidget):
 
                 # Vectorized displacement
                 conf = self.mol.GetConformer()
-                new_pos = self.base_coords + mode * factor
+                new_pos = self.rest_coords + mode * factor
                 conf.SetPositions(new_pos)
 
                 if self.context:

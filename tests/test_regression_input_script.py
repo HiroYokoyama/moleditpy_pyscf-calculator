@@ -15,6 +15,6 @@ def test_reproduction_script_carries_guess_threads_and_escaped_literals(monkeypa
     assert not any(isinstance(node, ast.Raise) for node in ast.parse(script).body)
     assert "lib.num_threads(4)" in script
     assert "mf.kernel(dm0=dm0)" in script
-    assert "dm0[1, ao_start:ao_end, ao_start:ao_end] = 0.0" in script
+    assert "dm0[1, a0:a1, a0:a1] = 0.0" in script
     assert repr(config["basis"]) in script
     assert repr(config["functional"]) in script

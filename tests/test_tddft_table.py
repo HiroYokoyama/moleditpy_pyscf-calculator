@@ -128,7 +128,7 @@ class TestTddftTable(unittest.TestCase):
             self.assertIn("-76.432100", args)
 
             # Wavelength parsing of infinity
-            self.assertIn("inf", args)
+            self.assertIn("n/a", args)
 
     @patch("builtins.open", new_callable=mock_open)
     def test_save_csv(self, mock_file):

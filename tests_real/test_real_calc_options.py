@@ -469,11 +469,12 @@ UHF_TASKS = [("HOMO_A", 0, 4), ("HOMO_B", 1, 3), ("LUMO_B", 1, 4), ("MO 5_A", 0,
 
 
 def _same_cube(path, mol, coeff, tmp_path):
-    from conftest import read_cube
+    from conftest import load_plugin_modules, read_cube
     from pyscf.tools import cubegen
 
+    worker, _ = load_plugin_modules()
     ref_path = str(tmp_path / "ref.cube")
-    cubegen.orbital(mol, ref_path, coeff)
+    cubegen.orbital(mol, ref_path, coeff, **worker.cube_grid(mol))
     got, _ = read_cube(path)
     ref, _ = read_cube(ref_path)
     return np.allclose(got, ref, atol=1e-8)

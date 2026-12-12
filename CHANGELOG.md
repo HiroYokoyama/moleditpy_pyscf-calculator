@@ -71,6 +71,41 @@ version are worth checking.
   project captures the open dialog's settings; resetting clears charge, spin
   and the scan; a molecule without 3D coordinates no longer crashes the run
   button.
+- **Wrong results, up to 5.0.3: isotope labels (D, 13C, ...) were ignored.**
+  Frequencies and thermochemistry always used the most common isotope's
+  mass. Labelled atoms now use their isotope mass.
+- **Wrong results, up to 5.0.3: hydrogens kept only as implicit counts were
+  dropped from the calculation,** silently turning the molecule into a
+  radical. A calculation now asks before it runs on such a structure.
+- **Wrong results, up to 5.0.3: a TDDFT state with zero or negative
+  excitation energy got a negative or infinite wavelength.** It is now shown
+  as n/a with a warning that the ground state is unstable.
+- **Wrong results, up to 5.0.3: numerical-Hessian frequencies used the
+  default SCF convergence,** which is too loose for finite differences. The
+  displaced SCFs now converge to 1e-10, and a coarse DFT grid is warned
+  about.
+- **Wrong results, up to 5.0.3: scan atoms picked without the measurement
+  tool were taken in selection order,** so an angle or dihedral could be
+  measured around the wrong atom. The order now follows the bonds, and an
+  ambiguous selection is refused.
+- Frequency jobs now report IR intensities (km/mol), shown in the
+  frequency list with an IR spectrum. They need a Numerical Hessian with a
+  solvent and are not available for ROHF/ROKS with the analytic Hessian.
+- Vibrational modes are animated on the geometry they were computed on, and
+  every mode is scaled to the same maximum displacement.
+- A geometry optimization with point-group symmetry no longer moves the
+  molecule away from where it sat in the editor.
+- Cube files (MEP, density, orbitals) use a wider margin, so diffuse
+  orbitals and anions are no longer cut off at the box edge.
+- ROHF/ROKS energy diagrams show separate alpha and beta levels.
+- Spin-density surfaces open at an isovalue suited to spin density.
+- The saved input script now reproduces the whole job (optimization,
+  frequencies with thermochemistry, TDDFT and both scan types), not only the
+  single-point energy.
+- PySCF's timer level is restored after a job; settings that cannot be
+  restored as saved are reported in the log; loading a project refreshes an
+  open dialog; the scan dialog says the point count includes both ends and
+  shows the step size.
 
 ## 5.0.3 — 2026-10-31
 
