@@ -895,6 +895,8 @@ class SpectrumWidget(QWidget):
             # FWHM = 2.355 * stdev.  sigma input is treated as FWHM here usually.
             s = sigma / 2.355
             for f, i in zip(self.freqs, self.intensities):
+                if not (np.isfinite(f) and np.isfinite(i)) or f <= 0:
+                    continue
                 # Normalized Gaussian? Or just height? Usually user wants peak height ~ intensity
                 # Exp factor
                 self.curve_y += i * np.exp(-((self.curve_x - f) ** 2) / (2 * s**2))
@@ -903,6 +905,8 @@ class SpectrumWidget(QWidget):
             # FWHM = 2*gamma. gamma = sigma/2
             gamma = sigma / 2.0
             for f, i in zip(self.freqs, self.intensities):
+                if not (np.isfinite(f) and np.isfinite(i)) or f <= 0:
+                    continue
                 self.curve_y += i * (gamma**2 / ((self.curve_x - f) ** 2 + gamma**2))
 
     def y_scale(self):

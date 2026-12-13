@@ -254,8 +254,10 @@ class EnergyDiagramDialog(QDialog):
             self, "lumo_energy"
         ):
             gap = abs(self.lumo_energy - self.homo_energy)
+            if gap < 0.01:
+                gap = 0.05
             center = (self.homo_energy + self.lumo_energy) / 2
-            range_size = gap * 3
+            range_size = max(gap * 3, 0.2)
             self.current_min = center - range_size / 2
             self.current_max = center + range_size / 2
         else:
@@ -599,18 +601,13 @@ class EnergyDiagramDialog(QDialog):
             return f"{e * factor:.{e_decimals}f} {unit_label_str}"
 
         def find_somo_indices(energies_a, occ_a, energies_b, occ_b):
-            """Find orbitals where Alpha is occupied but Beta is not (SOMO)"""
+            """Find orbitals where Alpha is occupied but Beta is not (SOMO)."""
             somo_indices = set()
-
-            # Use threshold 0.1 to avoid numerical precision errors
             occ_threshold = 0.1
-            n_alpha = sum(1 for o in occ_a if o > occ_threshold)
-            n_beta = sum(1 for o in occ_b if o > occ_threshold)
-
-            start_somo = n_beta
-            end_somo = n_alpha
-            for i in range(start_somo, end_somo):
-                somo_indices.add(i)
+            for i, oa in enumerate(occ_a):
+                ob = occ_b[i] if i < len(occ_b) else 0.0
+                if oa > occ_threshold and ob <= occ_threshold:
+                    somo_indices.add(i)
             return somo_indices
 
         if self.is_uhf:
