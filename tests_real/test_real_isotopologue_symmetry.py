@@ -42,7 +42,7 @@ def _methane_mol(nucprop=None):
 
 
 def test_isotopologue_rotational_symmetry_numbers():
-    worker = load_plugin_modules()["worker"]
+    worker, _ = load_plugin_modules()
     rsn = worker.rotational_symmetry_number
 
     assert rsn(_water_mol()) == 2

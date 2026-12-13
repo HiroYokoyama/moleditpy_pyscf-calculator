@@ -1405,7 +1405,7 @@ class PySCFWorker(QThread):
                 b += [
                     "from pyscf.tools import finite_diff",
                     "mf.conv_tol = min(mf.conv_tol, 1e-10)",
-                    "mf.conv_tol_grad = min(getattr(mf, 'conv_tol_grad', 1e-5), 1e-6)",
+                    "mf.conv_tol_grad = min(getattr(mf, 'conv_tol_grad', None) or 1e-5, 1e-6)",
                     "hessian = finite_diff.Hessian(mf.nuc_grad_method()).kernel()",
                 ]
             else:
