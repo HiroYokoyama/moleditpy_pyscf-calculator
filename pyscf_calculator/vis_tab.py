@@ -1026,11 +1026,16 @@ class VisTab(QWidget):
                     return True
             return False
         if not re.fullmatch(r"(HOMO|LUMO|SOMO)([+-]\d+)?", search_label):
-            # Other properties: compare the label part of the name
+            # Other properties: compare the label part of the name (also
+            # matching multi-word names like spin_density.cube -> SPINDENSITY).
             for bn in basenames:
                 if ".cube" in bn:
-                    parts = bn.replace(".cube", "").split("_")
+                    stem = bn.replace(".cube", "")
+                    parts = stem.split("_")
                     if len(parts) >= 2 and "_".join(parts[1:]).upper() == search_label:
+                        return True
+                    stem_norm = re.sub(r"^\d+[ab]?_", "", stem).replace("_", "").upper()
+                    if stem_norm == search_label:
                         return True
             return False
         labels = {search_label}

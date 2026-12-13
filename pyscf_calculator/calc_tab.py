@@ -477,6 +477,7 @@ class CalcTab(QWidget):
             if idx_c >= 0:
                 self.charge_input.setCurrentIndex(idx_c)
             else:
+                self.charge_input.addItem(str(charge))
                 self.charge_input.setCurrentText(str(charge))
 
             target_str = str(suggested_spin)

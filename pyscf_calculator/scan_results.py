@@ -1,5 +1,6 @@
 import csv
 import logging
+import math
 import os
 
 import matplotlib
@@ -264,8 +265,15 @@ class ScanResultDialog(QDialog):
     def _reference_energy(self):
         """Zero of the relative scale: the lowest converged point. An
         unconverged energy is no bound and could shift the whole profile."""
-        conv = [r["energy"] for r in self.results if r.get("converged", True)]
-        return min(conv or [r["energy"] for r in self.results])
+        conv = [
+            r["energy"]
+            for r in self.results
+            if r.get("converged", True) and math.isfinite(r["energy"])
+        ]
+        if conv:
+            return min(conv)
+        finite = [r["energy"] for r in self.results if math.isfinite(r["energy"])]
+        return min(finite) if finite else 0.0
 
     def plot_data(self):
         if not self.results:

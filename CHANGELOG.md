@@ -8,7 +8,19 @@ Bugs that produced wrong results without any visible error are marked
 of them looked plausible on screen, so files and figures made with an affected
 version are worth checking.
 
-## 5.1.0 — unreleased
+## 5.1.1 — 2026-12-13
+
+Scientific accuracy and state-integrity fixes from full-codebase audit (#22):
+
+- **Wrong results, up to 5.1.0: broken-symmetry UHF/UKS relaxed scans could miss symmetry breaking at the optimized step geometry.** The final SCF on `mol_eq` called `step_mf.kernel()` directly instead of `_scan_point_scf()`, trapping points past the Coulson–Fischer crossing (or step 0 with no checkpoint) on the higher-energy restricted solution.
+- **Wrong display, up to 5.1.0: imaginary vibrational frequencies bled into the broadened IR spectrum curve.** `SpectrumWidget.recalc_curve()` now skips `f <= 0` and non-finite modes to match the stick plot and `y_scale()`.
+- **Wrong results, up to 5.1.0: asymmetric isotopologues (e.g. HDO, CH₃D) inherited the parent molecule's rotational symmetry number σ,** shifting rotational entropy and Gibbs free energy (`S_rot`, `S_tot`, `G_rot`, `G_tot`). `rotational_symmetry_number()` now distinguishes custom `mol.nucprop` isotope masses.
+- TDDFT/TDHF: complex or `NaN` excitation energies from unstable ground states no longer raise `TypeError` or write invalid `NaN` JSON (`tddft_results.json` now uses `_json_safe`).
+- Solvation: `_resolve_solvent_eps()` is now case-insensitive, logs a warning when falling back to Water for an unrecognized solvent name, and shares a single `_use_solvent()` predicate across SCF, logging, and script generation.
+- Generated `pyscf_input.py`: Frequency scripts now apply the same rotational symmetry tolerance (`1e-2` Bohr) and numerical-Hessian `conv_tol_grad` tightening as the plugin.
+- State & UI fixes: loading another project with the dialog open now clears stale visualization state (`optimized_xyz`, `chkfile_path`, actors) and `scan_params`; per-molecule `scan_params` are no longer saved into global defaults; `find_somo_indices` handles non-aufbau occupations; `EnergyDiagramDialog` double-click preserves a minimum span when `homo_energy == lumo_energy`; `spin_density.cube` properly disables the `"Spin Density"` checkbox; `LoadWorker` handles checkpoints without an `"scf"` group; `ScanResultsDialog._reference_energy()` ignores `NaN` energies; and `auto_detect_charge_spin` handles formal charges outside `[-5, +5]`.
+
+## 5.1.0 — 2026-12-12
 
 Display fixes. The numbers the calculations produce were already right; these
 fixes stop the results window from showing them wrongly or out of date.

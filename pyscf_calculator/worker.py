@@ -178,19 +178,99 @@ def ecp_for_basis(basis):
     return name if name.startswith(_ECP_BASIS_PREFIXES) else None
 
 
+_ISOTOPE_DUMMY_ELEMENTS = (
+    "He", "Ne", "Ar", "Kr", "Xe", "Rn",
+    "Li", "Be", "Na", "Mg", "K", "Ca", "Rb", "Sr", "Cs", "Ba", "Fr", "Ra",
+    "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn",
+    "Ga", "Ge", "As", "Se", "Br", "Y", "Zr", "Nb", "Mo", "Tc",
+    "Ru", "Rh", "Pd", "Ag", "Cd", "In", "Sn", "Sb", "Te", "I",
+    "La", "Ce", "Pr", "Nd", "Pm", "Sm", "Eu", "Gd", "Tb", "Dy",
+    "Ho", "Er", "Tm", "Yb", "Lu", "Hf", "Ta", "W", "Re", "Os",
+    "Ir", "Pt", "Au", "Hg", "Tl", "Pb", "Bi", "Po", "At", "Ac",
+    "Th", "Pa", "U", "Np", "Pu",
+)
+
+
+class _IsotopeSymmMol:
+    """Lightweight proxy for mol whose _atom symbols distinguish isotopes.
+
+    PySCF's symm.geom.detect_symm compares element symbols and ignores
+    mol.nucprop masses, so asymmetric isotopologues (e.g. HDO, CH3D) would
+    otherwise inherit the parent molecule's rotational symmetry number.
+    """
+
+    def __init__(self, mol, atoms):
+        self._mol = mol
+        self._atom = atoms
+
+    def __getattr__(self, name):
+        return getattr(self._mol, name)
+
+
+def _isotope_aware_symm_mol(mol):
+    """Return a proxy with distinct element labels when isotopes break symmetry."""
+    nucprop = getattr(mol, "nucprop", None)
+    raw_atoms = getattr(mol, "_atom", None)
+    if not nucprop or not isinstance(raw_atoms, (list, tuple)) or not raw_atoms:
+        return mol
+    try:
+        masses = list(mol.atom_mass_list(isotope_avg=True))
+    except Exception:  # noqa: BLE001 -- mock or non-standard mol
+        return mol
+    if len(masses) != len(raw_atoms):
+        return mol
+
+    pure_syms = []
+    for i, entry in enumerate(raw_atoms):
+        try:
+            sym = str(mol.atom_pure_symbol(i))
+        except Exception:  # noqa: BLE001
+            sym = str(entry[0])
+        pure_syms.append(sym)
+
+    # Group masses per element; only relabel when an element has >1 distinct mass.
+    by_elem = {}
+    for sym, m in zip(pure_syms, masses):
+        by_elem.setdefault(sym, set()).add(round(float(m), 4))
+    if all(len(ms) <= 1 for ms in by_elem.values()):
+        return mol
+
+    used = set(pure_syms)
+    pool = [el for el in _ISOTOPE_DUMMY_ELEMENTS if el not in used]
+    pool_iter = iter(pool)
+    label_map = {}
+    for sym, ms in by_elem.items():
+        ordered = sorted(ms)
+        label_map[(sym, ordered[0])] = sym
+        for extra_mass in ordered[1:]:
+            dummy = next(pool_iter, None)
+            if dummy is None:
+                return mol
+            label_map[(sym, extra_mass)] = dummy
+
+    relabeled = [
+        (label_map[(sym, round(float(m), 4))], entry[1])
+        for entry, sym, m in zip(raw_atoms, pure_syms, masses)
+    ]
+    return _IsotopeSymmMol(mol, relabeled)
+
+
 def rotational_symmetry_number(mol, tol=_THERMO_SYMM_TOL):
     """Rotational symmetry number with a tolerance that real geometries meet.
 
     pyscf.hessian.thermo detects the point group at symm.geom.TOLERANCE
     (1e-5 Bohr), which an editor or optimized structure never satisfies.
+    Asymmetric isotope substitutions in mol.nucprop are respected so
+    isotopologues (e.g. HDO, CH3D) get their true symmetry number.
     """
     from pyscf.hessian import thermo
     from pyscf.symm import geom as symm_geom
 
+    symm_mol = _isotope_aware_symm_mol(mol)
     old = symm_geom.TOLERANCE
     try:
         symm_geom.TOLERANCE = tol
-        return thermo.rotational_symmetry_number(mol)
+        return thermo.rotational_symmetry_number(symm_mol)
     finally:
         symm_geom.TOLERANCE = old
 
@@ -546,21 +626,28 @@ class PySCFWorker(QThread):
         except (TypeError, ValueError):
             return 0
 
+    def _use_solvent(self, solvent_name=None) -> bool:
+        """True when solvent_name (or config['solvent']) selects a real solvent."""
+        if solvent_name is None:
+            solvent_name = self.config.get("solvent", "None (Vacuum)")
+        return bool(solvent_name) and "None" not in str(solvent_name)
+
     def _resolve_solvent_eps(self, solvent_name: str) -> float:
         """Return the dielectric constant for solvent_name (water fallback on failure)."""
         _HARDCODED = {
-            "Water": 78.2,
-            "Ethanol": 24.5,
-            "Methanol": 32.7,
-            "Acetone": 20.7,
-            "THF": 7.58,
-            "Chloroform": 4.81,
-            "Dichloromethane": 8.93,
-            "Toluene": 2.38,
-            "Benzene": 2.27,
+            "water": 78.2,
+            "ethanol": 24.5,
+            "methanol": 32.7,
+            "acetone": 20.7,
+            "thf": 7.58,
+            "chloroform": 4.81,
+            "dichloromethane": 8.93,
+            "toluene": 2.38,
+            "benzene": 2.27,
         }
-        if solvent_name in _HARDCODED:
-            return _HARDCODED[solvent_name]
+        key = str(solvent_name or "").strip()
+        if key.lower() in _HARDCODED:
+            return _HARDCODED[key.lower()]
         try:
             from pyscf.solvent import ddcosmo
 
@@ -572,10 +659,16 @@ class PySCFWorker(QThread):
                 import pyscf.solvent.ddcosmo.param as dd_param
 
                 pyscf_eps = dd_param.EPSILON
-            lookup = solvent_name if solvent_name in pyscf_eps else solvent_name.lower()
-            return pyscf_eps.get(lookup, 78.2)
+            lookup = key if key in pyscf_eps else key.lower()
+            if lookup in pyscf_eps:
+                return pyscf_eps[lookup]
         except (ImportError, AttributeError, TypeError):
-            return 78.2
+            pass
+        self._log(
+            f"WARNING: Unknown solvent '{solvent_name}'; "
+            "falling back to Water (eps=78.2).\n"
+        )
+        return 78.2
 
     def _apply_solvent(self, mf, solvent_name: str):
         """Wrap mf with ddCOSMO using the resolved eps for solvent_name."""
@@ -607,7 +700,7 @@ class PySCFWorker(QThread):
         """
         mf = self._build_mf(mol, method_name, functional)
         solvent_name = self.config.get("solvent", "None (Vacuum)")
-        if solvent_name and "None" not in solvent_name:
+        if self._use_solvent(solvent_name):
             mf = self._apply_solvent(mf, solvent_name)
         self._apply_mf_settings(mf)
         return mf
@@ -977,7 +1070,7 @@ class PySCFWorker(QThread):
             self._log(f"Dispersion correction: {self.config.get('dispersion')}\n")
 
         solvent = self.config.get("solvent", "None (Vacuum)")
-        use_solvent = solvent != "None (Vacuum)"
+        use_solvent = self._use_solvent(solvent)
         eps_value = self._resolve_solvent_eps(solvent) if use_solvent else 0.0
         if use_solvent:
             self._log(f"Solvent Model: ddCOSMO ({solvent}) eps={eps_value}\n")
@@ -1211,7 +1304,7 @@ class PySCFWorker(QThread):
         basis = cfg.get("basis", "sto-3g")
         ecp = ecp_for_basis(basis)
         solvent = cfg.get("solvent", "None (Vacuum)")
-        use_solvent = solvent != "None (Vacuum)"
+        use_solvent = self._use_solvent(solvent)
         try:
             conv_tol = float(cfg.get("conv_tol", "1e-9"))
         except (TypeError, ValueError):
@@ -1312,6 +1405,7 @@ class PySCFWorker(QThread):
                 b += [
                     "from pyscf.tools import finite_diff",
                     "mf.conv_tol = min(mf.conv_tol, 1e-10)",
+                    "mf.conv_tol_grad = min(getattr(mf, 'conv_tol_grad', None) or 1e-5, 1e-6)",
                     "hessian = finite_diff.Hessian(mf.nuc_grad_method()).kernel()",
                 ]
             else:
@@ -1319,12 +1413,18 @@ class PySCFWorker(QThread):
             b += [
                 "freq = thermo.harmonic_analysis(mol, hessian)",
                 "print('Frequencies (cm-1):', freq['freq_wavenumber'])",
-                "td = thermo.thermo(",
-                "    mf,",
-                "    freq['freq_au'],",
-                f"    temperature={float(cfg.get('temperature', 298.15))},",
-                f"    pressure={float(cfg.get('pressure', 101325))},",
-                ")",
+                "from pyscf.symm import geom as symm_geom",
+                "_old_tol = symm_geom.TOLERANCE",
+                "try:",
+                f"    symm_geom.TOLERANCE = {_THERMO_SYMM_TOL}",
+                "    td = thermo.thermo(",
+                "        mf,",
+                "        freq['freq_au'],",
+                f"        temperature={float(cfg.get('temperature', 298.15))},",
+                f"        pressure={float(cfg.get('pressure', 101325))},",
+                "    )",
+                "finally:",
+                "    symm_geom.TOLERANCE = _old_tol",
                 "thermo.dump_thermo(mol, td)",
             ]
         if "TDDFT" in job_type:
@@ -1669,9 +1769,6 @@ class PySCFWorker(QThread):
             self._log(f"NOTE: IR intensities could not be computed ({exc}).\n")
             return None
 
-    def _use_solvent(self):
-        return self.config.get("solvent", "None (Vacuum)") != "None (Vacuum)"
-
     def _run_frequency(self, mf, mol, job_type, method_name, results):
         self._log(f"Starting Frequency Analysis using {method_name}...\n")
         if not mf.e_tot:
@@ -1850,7 +1947,13 @@ class PySCFWorker(QThread):
         exc_au = getattr(td_obj, "e", None)
         if exc_au is None or np.ndim(exc_au) != 1:
             exc_au = [e - e_ground for e in energies_exc]
-        exc_au = [float(x) for x in exc_au]
+
+        def _exc_to_float(val):
+            if isinstance(val, (complex, np.complexfloating)):
+                return float("nan") if abs(val.imag) > 1e-12 else float(val.real)
+            return float(val)
+
+        exc_au = [_exc_to_float(x) for x in exc_au]
 
         conv = self._tddft_converged_flags(
             getattr(td_obj, "converged", None), len(energies_exc)
@@ -1867,28 +1970,36 @@ class PySCFWorker(QThread):
         rows = []
         n_near_zero = 0
         n_negative = 0
+        n_unstable = 0
         for i, e_exc_tot in enumerate(energies_exc):
             exc_ev = exc_au[i] * _HARTREE_TO_EV
-            # A zero, near-zero or negative excitation energy has no
-            # meaningful wavelength: the ground state is degenerate or
-            # unstable (see _TDDFT_NEAR_ZERO_EV).
-            if exc_ev > self._TDDFT_NEAR_ZERO_EV:
+            # A zero, near-zero, negative, or non-finite/complex excitation
+            # energy has no meaningful wavelength: the ground state is
+            # degenerate or unstable (see _TDDFT_NEAR_ZERO_EV).
+            if not math.isfinite(exc_ev):
+                exc_nm = None
+                nm_txt = f"{'n/a':<12}"
+                ev_txt = f"{'n/a':<12}"
+                n_unstable += 1
+            elif exc_ev > self._TDDFT_NEAR_ZERO_EV:
                 exc_nm = _HC_EV_NM / exc_ev
                 nm_txt = f"{exc_nm:<12.2f}"
+                ev_txt = f"{exc_ev:<12.4f}"
             else:
                 exc_nm = None
                 nm_txt = f"{'n/a':<12}"
+                ev_txt = f"{exc_ev:<12.4f}"
                 if exc_ev < -self._TDDFT_NEAR_ZERO_EV:
                     n_negative += 1
                 else:
                     n_near_zero += 1
             osc = oscs[i] if i < len(oscs) else 0.0
             mark = "" if conv[i] else "  (not converged)"
-            self._log(f"{i + 1:<6} {exc_ev:<12.4f} {nm_txt} {osc:<10.4f}{mark}\n")
+            self._log(f"{i + 1:<6} {ev_txt} {nm_txt} {osc:<10.4f}{mark}\n")
             rows.append(
                 {
                     "state": i + 1,
-                    "energy_total": e_exc_tot,
+                    "energy_total": _exc_to_float(e_exc_tot),
                     "excitation_energy_ev": exc_ev,
                     "wavelength_nm": exc_nm,
                     "oscillator_strength": osc,
@@ -1904,10 +2015,11 @@ class PySCFWorker(QThread):
                 "degenerate or unstable ground state; not a physical "
                 "excitation.\n"
             )
-        if n_negative:
+        if n_negative or n_unstable:
+            n_bad = n_negative + n_unstable
             self._log(
-                f"WARNING: {n_negative} excitation energ"
-                f"{'y is' if n_negative == 1 else 'ies are'} negative: the SCF "
+                f"WARNING: {n_bad} excitation energ"
+                f"{'y is' if n_bad == 1 else 'ies are'} negative or imaginary: the SCF "
                 "ground state is unstable (a lower-energy solution exists, "
                 "e.g. broken symmetry or another spin state); not a physical "
                 "excitation.\n"
@@ -1920,18 +2032,27 @@ class PySCFWorker(QThread):
         try:
             with open(res_file, "w", encoding="utf-8") as f:
                 f.write(self._TDDFT_HEADER + "\n" + "-" * 45 + "\n")
-                f.writelines(
-                    f"{r['state']:<6} {r['excitation_energy_ev']:<12.4f} "
-                    + (
-                        f"{r['wavelength_nm']:<12.2f}"
-                        if r["wavelength_nm"] is not None
+                for r in rows:
+                    ev = r["excitation_energy_ev"]
+                    ev_txt = (
+                        f"{ev:<12.4f}"
+                        if ev is not None and math.isfinite(ev)
                         else f"{'n/a':<12}"
                     )
-                    + f" {r['oscillator_strength']:<10.4f}"
-                    + ("" if r.get("converged", True) else "  (not converged)")
-                    + "\n"
-                    for r in rows
-                )
+                    nm = r["wavelength_nm"]
+                    nm_txt = (
+                        f"{nm:<12.2f}"
+                        if nm is not None and math.isfinite(nm)
+                        else f"{'n/a':<12}"
+                    )
+                    osc = r["oscillator_strength"]
+                    osc_txt = (
+                        f"{osc:<10.4f}"
+                        if osc is not None and math.isfinite(osc)
+                        else f"{'n/a':<10}"
+                    )
+                    mark = "" if r.get("converged", True) else "  (not converged)"
+                    f.write(f"{r['state']:<6} {ev_txt} {nm_txt} {osc_txt}{mark}\n")
             self._log(f"TDDFT results saved to: {res_file}\n")
         except OSError as e_save:
             self._log(f"Warning: Failed to save TDDFT text result: {e_save}\n")
@@ -1939,7 +2060,7 @@ class PySCFWorker(QThread):
         json_file = os.path.join(self.out_dir, "tddft_results.json")
         try:
             with open(json_file, "w", encoding="utf-8") as f:
-                json.dump({"tddft_data": rows}, f, indent=2)
+                json.dump(_json_safe({"tddft_data": rows}), f, indent=2)
             self._log(f"TDDFT results saved to: {json_file}\n")
         except (OSError, TypeError, ValueError) as e_json:
             self._log(f"Warning: Failed to save TDDFT JSON: {e_json}\n")
@@ -2329,7 +2450,8 @@ class PySCFWorker(QThread):
                     # reset(), not `.mol =`: the DFT grids and the solvent
                     # cavity are only rebuilt for the new geometry by reset().
                     step_mf.reset(mol_eq)
-                    e_tot = step_mf.kernel()
+                    self._scan_point_scf(step_mf, mol_eq, method_name, dm_prev)
+                    e_tot = step_mf.e_tot
                     self._check_stop()
                     step_converged = (
                         bool(getattr(step_mf, "converged", True)) and opt_conv
@@ -2778,6 +2900,8 @@ class LoadWorker(QThread):
         if self._stop_requested:
             return None
         scf_data = scf.chkfile.load(self.chkfile, "scf")
+        if not isinstance(scf_data, dict):
+            scf_data = {}
         scf_type, mo_energy, mo_occ = classify_mo_data(
             scf_data.get("mo_energy"), scf_data.get("mo_occ")
         )

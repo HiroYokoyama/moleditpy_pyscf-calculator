@@ -319,42 +319,7 @@ class PySCFDialog(QDialog):
             if getattr(self.calc_tab, "btn_scan_config", None) is not None:
                 self.calc_tab.btn_scan_config.hide()
 
-        if getattr(self, "vis_tab", None) is not None:
-            self._safe_stop_worker(self.vis_tab.load_worker)
-
-            self._safe_stop_worker(self.vis_tab.prop_worker)
-            self.vis_tab._load_generation = getattr(self.vis_tab, "_load_generation", 0) + 1
-
-            self.vis_tab.clear_3d_actors()
-            self.vis_tab.chkfile_path = None
-            self.vis_tab.mo_data = None
-            self.vis_tab.freq_data = None
-            self.vis_tab.thermo_data = None
-            self.vis_tab.orb_list.clear()
-            self.vis_tab.file_list.clear()
-            self.vis_tab.result_path_display.clear()
-            self.vis_tab.btn_load_geom.setEnabled(False)
-            self.vis_tab.btn_run_analysis.setEnabled(False)
-            self.vis_tab.btn_show_diagram.setEnabled(False)
-            self.vis_tab.btn_show_thermo.setEnabled(False)
-
-            self.vis_tab.close_freq_window()
-            self.vis_tab.close_result_windows()
-
-            # Clear stale visualization state so the Isovalue/Opacity/ESP
-            # controls (which stay enabled and connected to their update
-            # slots) don't silently redraw a cube file or grid belonging to
-            # the document that was just discarded.
-            self.vis_tab.last_out_dir = None
-            self.vis_tab.optimized_xyz = None
-            self.vis_tab.loaded_file = None
-            self.vis_tab.mode = "standard"
-            self.vis_tab.visualizer = None
-            self.vis_tab.mapped_visualizer = None
-            if getattr(self.vis_tab, "vis_controls", None) is not None:
-                self.vis_tab.vis_controls.setEnabled(False)
-            if getattr(self.vis_tab, "mapped_group", None) is not None:
-                self.vis_tab.mapped_group.hide()
+        self._clear_vis_tab_state()
 
         # Clear internal state
         self.struct_source = "Current Editor"
@@ -373,13 +338,51 @@ class PySCFDialog(QDialog):
 
         self.log("Document reset: Plugin state cleared.")
 
+    def _clear_vis_tab_state(self):
+        """Clear visualization state so a discarded/previous project cannot leak."""
+        if getattr(self, "vis_tab", None) is None:
+            return
+        self._safe_stop_worker(self.vis_tab.load_worker)
+        self._safe_stop_worker(self.vis_tab.prop_worker)
+        self.vis_tab._load_generation = getattr(self.vis_tab, "_load_generation", 0) + 1
+
+        self.vis_tab.clear_3d_actors()
+        self.vis_tab.chkfile_path = None
+        self.vis_tab.mo_data = None
+        self.vis_tab.freq_data = None
+        self.vis_tab.thermo_data = None
+        self.vis_tab.orb_list.clear()
+        self.vis_tab.file_list.clear()
+        self.vis_tab.result_path_display.clear()
+        self.vis_tab.btn_load_geom.setEnabled(False)
+        self.vis_tab.btn_run_analysis.setEnabled(False)
+        self.vis_tab.btn_show_diagram.setEnabled(False)
+        self.vis_tab.btn_show_thermo.setEnabled(False)
+
+        self.vis_tab.close_freq_window()
+        self.vis_tab.close_result_windows()
+
+        # Clear stale visualization state so the Isovalue/Opacity/ESP
+        # controls (which stay enabled and connected to their update
+        # slots) don't silently redraw a cube file or grid belonging to
+        # the document that was just discarded.
+        self.vis_tab.last_out_dir = None
+        self.vis_tab.optimized_xyz = None
+        self.vis_tab.loaded_file = None
+        self.vis_tab.mode = "standard"
+        self.vis_tab.visualizer = None
+        self.vis_tab.mapped_visualizer = None
+        if getattr(self.vis_tab, "vis_controls", None) is not None:
+            self.vis_tab.vis_controls.setEnabled(False)
+        if getattr(self.vis_tab, "mapped_group", None) is not None:
+            self.vis_tab.mapped_group.hide()
+
     def save_custom_defaults(self):
         if getattr(self, "calc_tab", None) is None:
             return
         keys = [f[0] for f in _FIELDS if f[0] not in _NOT_IN_DEFAULTS]
         local_settings = _read_fields(self.calc_tab, keys)
         local_settings["root_path"] = self.calc_tab.out_dir_edit.text()
-        local_settings["scan_params"] = getattr(self.calc_tab, "scan_params", None)
         try:
             with open(_defaults_path(), "w", encoding="utf-8") as f:
                 json.dump(local_settings, f, indent=4)
@@ -416,6 +419,10 @@ class PySCFDialog(QDialog):
                 self.calc_tab.btn_scan_config.show()
 
     def load_settings(self):
+        # Clear any visualization state from a previously open project so an
+        # open dialog never retains stale results or optimized_xyz when the
+        # newly loaded project has no calculation history.
+        self._clear_vis_tab_state()
         self.apply_defaults()
 
         s = self.settings
@@ -427,6 +434,8 @@ class PySCFDialog(QDialog):
                 self.calc_tab.out_dir_edit.setText(s["out_dir"])
             if "scan_params" in s:
                 self.calc_tab.scan_params = s["scan_params"]
+            else:
+                self.calc_tab.scan_params = None
 
         raw_history = s.get("calc_history", [])
         self.calc_history = []
