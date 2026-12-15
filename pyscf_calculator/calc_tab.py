@@ -728,6 +728,12 @@ class CalcTab(QWidget):
             self.log(f"Error creating output directory: {e}")
             return
 
+        # The frequency viewer moves the editor's atoms (selected mode, animation
+        # frames); closing it puts the editor geometry back before it is read.
+        closed_freq_viewer = vis is not None and getattr(vis, "freq_vis", None) is not None
+        if closed_freq_viewer:
+            vis.close_freq_window()
+
         # Before any button is disabled: a molecule without 3D coordinates
         # used to raise later and leave Run disabled for good.
         try:
@@ -755,13 +761,20 @@ class CalcTab(QWidget):
         self.progress_bar.show()
         self.log_text.clear()
         self.log("Starting PySCF Calculation...\n---------------------------------")
+        if closed_freq_viewer:
+            self.log("Closed the frequency viewer so the job uses the editor's structure.")
 
         self.worker = PySCFWorker(xyz_str, config)
         connect_queued(self.worker.log_signal, self.log_append, self, (str,), cleanup=(self.worker.finished,))
         connect_queued(self.worker.finished_signal, self.on_finished, self, cleanup=(self.worker.finished,))
         connect_queued(self.worker.error_signal, self.on_error, self, (str,), cleanup=(self.worker.finished,))
         connect_queued(self.worker.result_signal, self.parent_dialog.on_results, self, (dict,), cleanup=(self.worker.finished,))
-        connect_queued(self.worker.finished, self._on_worker_stopped, self, cleanup=(self.worker.finished,))
+        connect_queued(
+            self.worker.finished,
+            lambda w=self.worker: self._on_worker_stopped(w),
+            self,
+            cleanup=(self.worker.finished,),
+        )
 
         self.worker.start()
 
@@ -863,17 +876,16 @@ class CalcTab(QWidget):
         self.log("Cancellation requested; waiting for the current calculation step to exit safely.")
 
     @Slot()
-    def _on_worker_stopped(self):
+    def _on_worker_stopped(self, worker=None):
         """Clean up once the worker thread has fully exited.
 
-        Reached from QThread.finished and directly from stop_calculation(),
-        so it can run twice; the `self.worker is None` guard keeps the second
-        call from resetting the UI of a calculation started in between.
+        Reached from the worker's QThread.finished, which passes that worker:
+        a queued signal from an older worker must not reset the UI of the
+        current one. Safe to call twice.
         """
         if self.worker is None:
             return  # Already cleaned up (duplicate signal delivery)
-        sender = getattr(self, "sender", lambda: None)()
-        if sender is not None and sender is not self.worker:
+        if worker is not None and worker is not self.worker:
             return  # A queued signal from an older worker.
         if self.worker._stop_requested:
             self.log("Calculation stopped.")

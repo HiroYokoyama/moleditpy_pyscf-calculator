@@ -218,7 +218,8 @@ def test_roks_somo_named_somo_in_both_columns_and_prompt(plugin, app):
         by_col.setdefault(idx, []).append(label)
     assert by_col[8] == ["SOMO", "SOMO"]  # alpha and beta column alike
     assert by_col[7] == ["SOMO-1", "SOMO-1"]
-    assert by_col[6] == ["HOMO-2", "HOMO-2"]
+    # doubly occupied below the SOMOs count from the highest of them
+    assert by_col[6] == ["HOMO", "HOMO"]
     got = _click_every_zone(dlg)
     assert ("SOMO" in {label for i, label, _s in got if i == 8})
     dlg.close()
@@ -230,7 +231,7 @@ def test_single_column_rohf_somo(plugin, app):
     dlg.current_min, dlg.current_max = -1.2, 0.5
     dlg.grab()
     labels = {z[1]: z[2] for z in dlg.hit_zones}
-    assert labels == {0: "HOMO-2", 1: "HOMO-1", 2: "SOMO", 3: "LUMO"}
+    assert labels == {0: "HOMO-1", 1: "HOMO", 2: "SOMO", 3: "LUMO"}
     dlg.close()
 
 
@@ -239,7 +240,8 @@ def test_property_worker_names_somo_like_the_diagram(plugin):
     occ = np.array([2, 2, 2, 1, 1, 0], dtype=float)
     assert rl(4, 4, 5, occ) == "SOMO"
     assert rl(3, 4, 5, occ) == "SOMO-1"
-    assert rl(2, 4, 5, occ) == "HOMO-2"
+    assert rl(2, 4, 5, occ) == "HOMO"
+    assert rl(1, 4, 5, occ) == "HOMO-1"
     assert rl(5, 4, 5, occ) == "LUMO"
     # closed shell / UHF channel: unchanged
     assert rl(4, 4, 5, np.array([2, 2, 2, 2, 2, 0.0])) == "HOMO"

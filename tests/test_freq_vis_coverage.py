@@ -834,6 +834,24 @@ class TestSaveAsGifFullPath(unittest.TestCase):
         msg = info_m.call_args[0][2]
         self.assertTrue(msg.endswith(".gif"))
 
+    def test_no_captured_frame_warns_instead_of_silence(self):
+        fv, plotter = self._fv_ready()
+        plotter.screenshot.return_value = None
+        gif_path = os.path.join(os.environ.get("TEMP", "."), "freq_vis_empty.gif")
+        with (
+            patch.object(
+                _mod.QFileDialog, "getSaveFileName", return_value=(gif_path, "")
+            ),
+            patch.object(_mod.time, "sleep"),
+            patch.object(_mod.QMessageBox, "information") as info_m,
+            patch.object(_mod.QMessageBox, "warning") as warn_m,
+        ):
+            fv.save_as_gif()
+        info_m.assert_not_called()
+        warn_m.assert_called_once()
+        self.assertIn("Failed to capture frames", warn_m.call_args[0][2])
+        self.assertFalse(os.path.exists(gif_path))
+
     def test_exception_during_frame_loop_shows_critical(self):
         fv, plotter = self._fv_ready()
         plotter.render.side_effect = RuntimeError("render failed")

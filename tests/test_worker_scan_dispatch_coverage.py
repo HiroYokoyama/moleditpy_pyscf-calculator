@@ -369,6 +369,76 @@ class TestRigidScan(unittest.TestCase):
         w.result_signal.emit.assert_not_called()
         w.error_signal.emit.assert_not_called()
 
+    def _read_saved(self, out_dir):
+        with open(os.path.join(out_dir, "scan_results.csv")) as fh:
+            rows = fh.read().splitlines()[1:]
+        with open(os.path.join(out_dir, "scan_trajectory.xyz")) as fh:
+            frames = fh.read().count("Step ")
+        return rows, frames
+
+    def test_failing_point_keeps_the_points_before_it(self):
+        """An SCF exception at one point lost every point computed so far
+        (the CSV and trajectory were written only after the loop)."""
+
+        class FailingMF(FakeMF):
+            def kernel(self, dm0=None):
+                if len(self.kernel_dm0) == 2:
+                    raise RuntimeError("SCF blew up")
+                return super().kernel(dm0)
+
+        chem_mock, _rw_mol, _conf = _make_rd_stub()
+        params = {"type": "Dist", "atoms": [0, 1], "start": .7, "end": .9, "steps": 4}
+        w, results, out_dir = _run(
+            _base_config("Rigid Scan", params), fake_mf=FailingMF(), chem_mock=chem_mock
+        )
+        self.assertEqual(len(results["scan_results"]), 2)
+        self.assertEqual(len(results["scan_trajectory"]), 2)
+        rows, frames = self._read_saved(out_dir)
+        self.assertEqual((len(rows), frames), (2, 2))
+        logs = " ".join(str(c) for c in w.log_signal.emit.call_args_list)
+        self.assertIn("step 3 failed: SCF blew up", logs)
+        self.assertIn("Rigid scan incomplete: only 2 of 4", logs)
+
+    def test_failure_at_the_first_point_is_an_error(self):
+        class FailingMF(FakeMF):
+            def kernel(self, dm0=None):
+                raise RuntimeError("SCF blew up")
+
+        chem_mock, _rw_mol, _conf = _make_rd_stub()
+        params = {"type": "Dist", "atoms": [0, 1], "start": .7, "end": .9, "steps": 2}
+        w, _results, _out_dir = _run(
+            _base_config("Rigid Scan", params), fake_mf=FailingMF(), chem_mock=chem_mock
+        )
+        w.finished_signal.emit.assert_not_called()
+        self.assertIn("step 1 failed", w.error_signal.emit.call_args[0][0])
+
+    def test_stop_during_a_point_saves_the_points_before_it(self):
+        """Stop raised InterruptedError out of the loop, so nothing was saved."""
+        holder = {}
+
+        class StoppingMF(FakeMF):
+            def kernel(self, dm0=None):
+                if len(self.kernel_dm0) == 1:
+                    holder["w"]._stop_requested = True
+                    raise InterruptedError("Calculation cancelled")
+                return super().kernel(dm0)
+
+        chem_mock, _rw_mol, _conf = _make_rd_stub()
+        params = {"type": "Dist", "atoms": [0, 1], "start": .7, "end": .9, "steps": 3}
+        real_make = _make_worker
+
+        def _capture(config, xyz="H 0 0 0\nH 0 0 0.74"):
+            holder["w"] = real_make(config, xyz)
+            return holder["w"]
+
+        with patch(f"{__name__}._make_worker", _capture):
+            w, _results, out_dir = _run(
+                _base_config("Rigid Scan", params), fake_mf=StoppingMF(), chem_mock=chem_mock
+            )
+        w.error_signal.emit.assert_not_called()
+        rows, frames = self._read_saved(out_dir)
+        self.assertEqual((len(rows), frames), (1, 1))
+
     def test_sanitize_exception_falls_back_to_partial_update(self):
         chem_mock, rw_mol, _conf = _make_rd_stub()
         chem_mock.SanitizeMol.side_effect = ValueError("bad valence")

@@ -740,6 +740,24 @@ class TestPaintEvent(unittest.TestCase):
         labels = {label for _, _, label, _ in d.hit_zones}
         self.assertIn("SOMO", labels)
 
+    def test_roks_doubly_occupied_count_from_below_the_somos(self):
+        """The highest doubly occupied level under two SOMOs was "HOMO-2"."""
+        roks_data = {
+            "type": "ROKS",
+            "energies": [-10.0, -5.0, -1.0, -0.9, 2.0],
+            "occupations": [2.0, 2.0, 1.0, 1.0, 0.0],
+        }
+        d = _make_dialog(roks_data)
+        d.unit_combo = types.SimpleNamespace(currentText=lambda: "eV")
+        d.current_min, d.current_max = -12.0 * 27.2114, 3.0 * 27.2114
+        _install_stubs()
+        d.paintEvent(MagicMock())
+        labels = {idx: label for _, idx, label, _ in d.hit_zones}
+        self.assertEqual(labels.get(1), "HOMO")
+        self.assertEqual(labels.get(0), "HOMO-1")
+        self.assertEqual(labels.get(3), "SOMO")
+        self.assertEqual(labels.get(2), "SOMO-1")
+
 
 if __name__ == "__main__":
     unittest.main()

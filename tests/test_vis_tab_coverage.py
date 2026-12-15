@@ -553,6 +553,17 @@ class TestPopulateAnalysisOptions(unittest.TestCase):
         self.assertIn("MO 1_HOMO-2", tasks)
         self.assertEqual(len(tasks), 2 + 2 + 3)  # ESP, SD, 2 virtuals, 3 SOMOs
 
+    def test_roks_doubly_occupied_below_somos_start_at_homo(self):
+        vt = _make_vis_tab(
+            mo_data={"type": "ROKS", "occupations": [2, 2, 2, 1, 1, 0, 0], "energies": []}
+        )
+        vt.populate_analysis_options()
+        texts = [vt.orb_list.item(i).text() for i in range(vt.orb_list.count())]
+        homos = [t for t in texts if t.startswith(("HOMO", "SOMO"))]
+        self.assertEqual(homos, ["SOMO", "SOMO-1", "HOMO", "HOMO-1", "HOMO-2"])
+        # the task still names the orbital by its index
+        self.assertIn("MO 3_HOMO-2", self._tasks(vt))
+
 
 # ---------------------------------------------------------------------------
 # disable_existing_analysis_items

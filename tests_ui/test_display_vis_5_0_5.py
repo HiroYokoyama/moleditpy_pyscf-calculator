@@ -330,6 +330,8 @@ def test_roks_items_have_distinct_somo_labels_and_capped_lumos(dialog):
     texts = [t for t, _, _ in _items(tab)]
     assert texts.count("SOMO") == 1
     assert "SOMO-1" in texts
+    # doubly occupied below the SOMOs: HOMO, HOMO-1, ... from the highest
+    assert [t for t in texts if t.startswith("HOMO")] == ["HOMO", "HOMO-1", "HOMO-2"]
     assert [t for t in texts if t.startswith("LUMO")] == ["LUMO+1", "LUMO"]
 
 
