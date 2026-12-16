@@ -130,6 +130,31 @@ class TestTddftTable(unittest.TestCase):
             # Wavelength parsing of infinity
             self.assertIn("n/a", args)
 
+    def test_null_energies_show_na_instead_of_failing(self):
+        """An imaginary excitation energy is saved as null; formatting None
+        raised TypeError and the table did not open."""
+        rows = [
+            {
+                "state": 1,
+                "excitation_energy_ev": None,
+                "wavelength_nm": None,
+                "oscillator_strength": None,
+                "energy_total": float("nan"),
+                "converged": True,
+            },
+            dict(self.mock_results[0]),
+        ]
+        with patch.object(tddft_mod, "QTableWidgetItem") as MockItem:
+            table = TddftTable.__new__(TddftTable)
+            table.results = rows
+            table.table = MagicMock()
+
+            table.populate()
+
+            args = [c[0][0] for c in MockItem.call_args_list if c[0]]
+            self.assertEqual(args.count("n/a"), 4)
+            self.assertIn("4.5678", args)
+
     @patch("builtins.open", new_callable=mock_open)
     def test_save_csv(self, mock_file):
         table = TddftTable.__new__(TddftTable)

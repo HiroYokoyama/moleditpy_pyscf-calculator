@@ -682,6 +682,69 @@ class TestRunCalculationEdgeCases(_BaseTabTest):
         self.tab.stop_btn.setEnabled.assert_called_with(True)
         self.tab.progress_bar.show.assert_called_once()
 
+    def test_finished_callback_carries_its_own_worker(self):
+        self._wire_common(out_dir=os.path.abspath("out"))
+        worker = MagicMock()
+        _calc_tab_mod.PySCFWorker = MagicMock(return_value=worker)
+        _calc_tab_mod.rdkit_to_xyz = lambda m: "H 0 0 0"
+        calls = []
+        self.tab.cleanup_ui_state = MagicMock()
+
+        with patch.object(_calc_tab_mod.os, "makedirs"), patch.object(
+            _calc_tab_mod, "connect_queued", lambda sig, cb, *a, **k: calls.append((sig, cb))
+        ):
+            self.tab.run_calculation()
+
+        on_finished = [cb for sig, cb in calls if sig is worker.finished]
+        self.assertEqual(len(on_finished), 1)
+        self.tab.worker = MagicMock()  # a newer worker took over meanwhile
+        on_finished[0]()
+        self.assertIsNotNone(self.tab.worker)
+        self.tab.worker = worker
+        on_finished[0]()
+        self.assertIsNone(self.tab.worker)
+
+    def test_open_frequency_viewer_is_closed_before_coordinates_are_read(self):
+        """A selected or animating mode moved the editor's atoms, and the job
+        was submitted with that displaced geometry."""
+        self._wire_common(out_dir=os.path.abspath("out"))
+        geometry = {"xyz": "displaced"}
+        vis = MagicMock()
+        vis.load_worker = None
+        vis.prop_worker = None
+        vis.freq_vis = MagicMock()
+
+        def _close():
+            geometry["xyz"] = "editor"
+            vis.freq_vis = None
+
+        vis.close_freq_window = MagicMock(side_effect=_close)
+        self.tab.parent_dialog.vis_tab = vis
+        mock_worker_cls = MagicMock()
+        _calc_tab_mod.PySCFWorker = mock_worker_cls
+        _calc_tab_mod.rdkit_to_xyz = lambda m: geometry["xyz"]
+
+        with patch.object(_calc_tab_mod.os, "makedirs"):
+            self.tab.run_calculation()
+
+        vis.close_freq_window.assert_called_once()
+        self.assertEqual(mock_worker_cls.call_args[0][0], "editor")
+
+    def test_no_frequency_viewer_nothing_is_closed(self):
+        self._wire_common(out_dir=os.path.abspath("out"))
+        vis = MagicMock()
+        vis.load_worker = None
+        vis.prop_worker = None
+        vis.freq_vis = None
+        self.tab.parent_dialog.vis_tab = vis
+        _calc_tab_mod.PySCFWorker = MagicMock()
+        _calc_tab_mod.rdkit_to_xyz = lambda m: "H 0 0 0"
+
+        with patch.object(_calc_tab_mod.os, "makedirs"):
+            self.tab.run_calculation()
+
+        vis.close_freq_window.assert_not_called()
+
 
 class TestStopCalculation(_BaseTabTest):
     def test_no_worker_returns_immediately(self):
@@ -801,6 +864,20 @@ class TestOnWorkerStopped(_BaseTabTest):
         self.tab.worker = MagicMock()
         self.tab.cleanup_ui_state = MagicMock()
         self.tab._on_worker_stopped()
+        self.assertIsNone(self.tab.worker)
+        self.tab.cleanup_ui_state.assert_called_once()
+
+
+    def test_signal_from_an_older_worker_is_ignored(self):
+        """sender() is always None through connect_queued, so the old check
+        never fired; the finishing worker is now passed explicitly."""
+        current = MagicMock()
+        self.tab.worker = current
+        self.tab.cleanup_ui_state = MagicMock()
+        self.tab._on_worker_stopped(MagicMock())
+        self.assertIs(self.tab.worker, current)
+        self.tab.cleanup_ui_state.assert_not_called()
+        self.tab._on_worker_stopped(current)
         self.assertIsNone(self.tab.worker)
         self.tab.cleanup_ui_state.assert_called_once()
 

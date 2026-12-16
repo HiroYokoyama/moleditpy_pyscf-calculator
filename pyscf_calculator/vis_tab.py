@@ -930,8 +930,10 @@ class VisTab(QWidget):
                 item.setData(Qt.ItemDataRole.UserRole, task_str)
                 self.orb_list.addItem(item)
 
-            # HOMOs
+            # HOMOs; below the SOMOs of a restricted open shell, the doubly
+            # occupied ones count from the highest of them: HOMO, HOMO-1, ...
             n_somo = 0
+            n_double = 0
             for i in range_homo:
                 target_idx = my_homo_idx - i
                 if target_idx < 0:
@@ -950,10 +952,9 @@ class VisTab(QWidget):
                     # one label per singly occupied orbital: SOMO, SOMO-1, ...
                     label = "SOMO" if n_somo == 0 else f"SOMO-{n_somo}"
                     n_somo += 1
-                elif i == 0:
-                    label = "HOMO"
                 else:
-                    label = f"HOMO-{i}"
+                    label = "HOMO" if n_double == 0 else f"HOMO-{n_double}"
+                    n_double += 1
 
                 full_label = f"{label}{label_suffix}"
                 worker_label = "HOMO" if i == 0 else f"HOMO-{i}"

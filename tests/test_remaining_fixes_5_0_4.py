@@ -1,7 +1,10 @@
 """Headless regressions for the second batch of 5.0.4 fixes (pure logic)."""
 import ast
+import contextlib
+import sys
+import types
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
@@ -16,6 +19,18 @@ def worker(monkeypatch):
 @pytest.fixture
 def utils(monkeypatch):
     return load_module(monkeypatch, "utils")
+
+
+@contextlib.contextmanager
+def _fake_elements():
+    """Stand-in for pyscf.data.elements (the suite has no PySCF)."""
+    elements = types.ModuleType("pyscf.data.elements")
+    elements.charge = {"H": 1, "O": 8}.__getitem__
+    elements.MASSES = [0.0, 1.008, 0, 0, 0, 0, 0, 0, 15.999]
+    data = types.ModuleType("pyscf.data")
+    data.elements = elements
+    with patch.dict(sys.modules, {"pyscf.data": data, "pyscf.data.elements": elements}):
+        yield
 
 
 def _rot(theta):
@@ -143,9 +158,12 @@ def test_isotope_nucprop_from_config(worker):
     assert w._isotope_nucprop(3) == {2: {"mass": 2.014}}
     mol = SimpleNamespace(natm=3, nucprop={}, atom_symbol=lambda i: "H")
     w._log = MagicMock()
-    w._apply_isotopes(mol, announce=True)
-    assert mol.nucprop == {2: {"mass": 2.014}}
-    assert "Isotope masses" in str(w._log.call_args)
+    with _fake_elements():
+        w._apply_isotopes(mol, announce=True)
+    # unlabeled atoms get explicit masses too (ECP charges would misname them)
+    assert mol.nucprop == {1: {"mass": 1.008}, 2: {"mass": 2.014}, 3: {"mass": 1.008}}
+    assert "H2 2.0140" in str(w._log.call_args)
+    assert "H1 " not in str(w._log.call_args)
 
 
 def test_rohf_alpha_beta_energies(worker):
@@ -248,10 +266,13 @@ def _script(worker, tmp_path, **cfg):
     config.update(cfg)
     w = worker.PySCFWorker("", config)
     w.out_dir = str(tmp_path)
-    mol = SimpleNamespace(natm=3, symmetry=False)
-    w._write_input_script(
-        "O 0 0 0\nH 0 0 1\nH 0 1 0", config["method"], "b3lyp", mol, 0, 78.4
+    mol = SimpleNamespace(
+        natm=3, symmetry=False, atom_symbol=lambda i: ("O", "H", "H")[i]
     )
+    with _fake_elements():
+        w._write_input_script(
+            "O 0 0 0\nH 0 0 1\nH 0 1 0", config["method"], "b3lyp", mol, 0, 78.4
+        )
     text = (tmp_path / "pyscf_input.py").read_text(encoding="utf-8")
     ast.parse(text)
     return text
@@ -270,7 +291,10 @@ def test_input_script_covers_optimization_and_frequencies(worker, tmp_path):
     assert "finite_diff.Hessian(mf.nuc_grad_method())" in text
     assert "temperature=310.0" in text and "pressure=200000.0" in text
     assert "thermo.dump_thermo(mol, td)" in text
-    assert "mol.nucprop = {2: {'mass': 2.014}}" in text
+    assert (
+        "mol.nucprop = {1: {'mass': 15.999}, 2: {'mass': 2.014}, 3: {'mass': 1.008}}"
+        in text
+    )
     assert "mf = mf.ddCOSMO()" in text and "mf.with_solvent.eps = 78.4" in text
 
 

@@ -191,6 +191,25 @@ _ISOTOPE_DUMMY_ELEMENTS = (
 )
 
 
+def with_all_masses(mol, nucprop):
+    """nucprop with a mass for every atom, the unlisted ones at the average mass.
+
+    With a non-empty mol.nucprop, PySCF's atom_mass_list looks up each unlisted
+    atom by atom_charge, which an ECP lowers to another element's Z (Cl with
+    lanl2dz gets nitrogen's mass), so every atom's mass is given explicitly.
+    """
+    from pyscf.data import elements
+
+    full = {}
+    for i in range(int(mol.natm)):
+        if i + 1 in nucprop:
+            full[i + 1] = nucprop[i + 1]
+        else:
+            z = elements.charge(mol.atom_symbol(i))
+            full[i + 1] = {"mass": float(elements.MASSES[z])}
+    return full
+
+
 class _IsotopeSymmMol:
     """Lightweight proxy for mol whose _atom symbols distinguish isotopes.
 
@@ -1194,7 +1213,10 @@ class PySCFWorker(QThread):
             return mol
         if not nucprop:
             return mol
-        mol.nucprop = {**dict(getattr(mol, "nucprop", None) or {}), **nucprop}
+        mol.nucprop = {
+            **dict(getattr(mol, "nucprop", None) or {}),
+            **with_all_masses(mol, nucprop),
+        }
         if announce:
             self._log(
                 "Isotope masses: "
@@ -1312,6 +1334,8 @@ class PySCFWorker(QThread):
             conv_tol = None
         is_ks = "KS" in method_name
         nucprop = self._isotope_nucprop(int(getattr(mol, "natm", 0) or 0))
+        if nucprop:
+            nucprop = with_all_masses(mol, nucprop)
 
         b = [
             "",
@@ -2194,6 +2218,7 @@ class PySCFWorker(QThread):
         method_name = getattr(self, "_method_name", self.config.get("method", "RHF"))
         functional = self.config.get("functional", "b3lyp")
         dm_prev = None  # density of the last converged point
+        failure = None
 
         for i, val in enumerate(scan_values):
             # Cooperative stop check — avoids force-kill between steps
@@ -2226,29 +2251,38 @@ class PySCFWorker(QThread):
                 new_xyz.append(f"{symbols[idx]} {pos.x:.6f} {pos.y:.6f} {pos.z:.6f}")
 
             xyz_block = f"{mol.natm}\nStep {i + 1}\n" + "\n".join(new_xyz)
-            trajectory.append(xyz_block)
 
-            # Build new PySCF mol
-            mol_step = gto.M(
-                atom="\n".join(new_xyz),
-                basis=mol.basis,
-                ecp=getattr(mol, "ecp", None) or {},
-                charge=mol.charge,
-                spin=mol.spin,
-                verbose=0,
-                max_memory=self.config.get("memory", 4000),
-            )
-            mol_step.build()
+            # A stop or a failing point ends the scan; the points so far are
+            # still saved below, as in the relaxed scan.
+            try:
+                mol_step = gto.M(
+                    atom="\n".join(new_xyz),
+                    basis=mol.basis,
+                    ecp=getattr(mol, "ecp", None) or {},
+                    charge=mol.charge,
+                    spin=mol.spin,
+                    verbose=0,
+                    max_memory=self.config.get("memory", 4000),
+                )
+                mol_step.build()
 
-            # 3. Single-point energy on a fresh mf, seeded from the last
-            # converged neighbour so the whole profile stays on one SCF
-            # solution instead of each point picking its own from minao.
-            mf_step = self._new_step_mf(mol_step, method_name, functional)
-            mf_step.chkfile = os.path.join(self.out_dir, f"scan_step_{i + 1}.chk")
-            mf_step.verbose = 0
+                # Single-point energy on a fresh mf, seeded from the last
+                # converged neighbour so the whole profile stays on one SCF
+                # solution instead of each point picking its own from minao.
+                mf_step = self._new_step_mf(mol_step, method_name, functional)
+                mf_step.chkfile = os.path.join(self.out_dir, f"scan_step_{i + 1}.chk")
+                mf_step.verbose = 0
 
-            self._scan_point_scf(mf_step, mol_step, method_name, dm_prev)
-            e_tot = mf_step.e_tot
+                self._scan_point_scf(mf_step, mol_step, method_name, dm_prev)
+                e_tot = mf_step.e_tot
+            except InterruptedError:
+                self._log("stopped.\n")
+                break
+            except Exception as e:  # noqa: BLE001 -- PySCF can fail in many ways; report and stop the scan
+                self._log(f"failed: {e}\n")
+                self._log(traceback.format_exc())
+                failure = f"step {i + 1} failed: {e}"
+                break
 
             # An unconverged point can sit many kcal/mol off and would
             # otherwise enter the profile looking like a real barrier.
@@ -2263,6 +2297,7 @@ class PySCFWorker(QThread):
             else:
                 self._log(f"E = {e_tot:.6f} Ha  ** SCF NOT CONVERGED **\n")
 
+            trajectory.append(xyz_block)
             scan_results.append(
                 {
                     "step": i + 1,
@@ -2279,6 +2314,10 @@ class PySCFWorker(QThread):
             QThread.msleep(10)
 
         if not scan_results and not self._stop_requested:
+            if failure:
+                raise RuntimeError(
+                    f"Rigid scan produced no point ({failure}). See the log for details."
+                )
             # e.g. a non-bonded distance/angle: the forced scan bond closes a
             # ring and RDKit refuses to move it at every step.
             raise RuntimeError(
@@ -2286,6 +2325,13 @@ class PySCFWorker(QThread):
                 "coordinate (atoms in a ring, or not bonded). Use a relaxed "
                 "scan or choose bonded atoms."
             )
+        if failure and scan_results:
+            msg = (
+                f"Rigid scan incomplete: only {len(scan_results)} of {steps} "
+                f"point(s) were computed (last problem: {failure})."
+            )
+            logger.warning(msg)
+            self._log(f"\n*** WARNING: {msg} ***\n")
 
         # Compile Results
         results["scan_results"] = scan_results
@@ -2700,6 +2746,10 @@ class PropertyWorker(QThread):
             if singly[idx]:
                 n_above = int(np.count_nonzero(singly[idx + 1 :]))
                 return "SOMO" if n_above == 0 else f"SOMO-{n_above}"
+            if idx <= homo_idx:
+                # doubly occupied below the SOMOs: counted from the highest
+                diff = int(np.count_nonzero(~singly[idx + 1 : homo_idx + 1]))
+                return "HOMO" if diff == 0 else f"HOMO-{diff}"
         if idx <= homo_idx:
             diff = homo_idx - idx
             return "HOMO" if diff == 0 else f"HOMO-{diff}"

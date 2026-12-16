@@ -27,6 +27,18 @@ def _wavelength_text(value):
     return f"{nm:.2f}"
 
 
+def _number_text(value, digits):
+    """Table text for a number: "n/a" when missing or not finite (an
+    imaginary excitation energy is saved as null)."""
+    try:
+        x = float(value)
+    except (TypeError, ValueError):
+        return "n/a"
+    if not math.isfinite(x):
+        return "n/a"
+    return f"{x:.{digits}f}"
+
+
 _UNCONVERGED_TIP = (
     "This excited state did not converge in the Davidson solver: "
     "its energy and oscillator strength are not reliable."
@@ -98,7 +110,7 @@ class TddftTable(QDialog):
             state_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
             ev_val = row.get("excitation_energy_ev", 0.0)
-            ev_item = QTableWidgetItem(f"{ev_val:.4f}")
+            ev_item = QTableWidgetItem(_number_text(ev_val, 4))
             ev_item.setTextAlignment(
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
             )
@@ -110,13 +122,13 @@ class TddftTable(QDialog):
             )
 
             osc_val = row.get("oscillator_strength", 0.0)
-            osc_item = QTableWidgetItem(f"{osc_val:.4f}")
+            osc_item = QTableWidgetItem(_number_text(osc_val, 4))
             osc_item.setTextAlignment(
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
             )
 
             tot_val = row.get("energy_total", 0.0)
-            tot_item = QTableWidgetItem(f"{tot_val:.6f}")
+            tot_item = QTableWidgetItem(_number_text(tot_val, 6))
             tot_item.setTextAlignment(
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
             )

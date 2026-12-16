@@ -8,6 +8,16 @@ Bugs that produced wrong results without any visible error are marked
 of them looked plausible on screen, so files and figures made with an affected
 version are worth checking.
 
+## 5.1.2 — unreleased
+
+- **Wrong results, up to 5.1.1: with an isotope label (D, 13C, ...) and an ECP basis (def2-* from Rb, ma-def2-*, lanl2dz), every unlabeled atom that carries an ECP got the mass of another element** in frequencies and thermochemistry (lanl2dz Cl got nitrogen's mass, def2 I manganese's). PySCF looks up an unlisted atom's mass by its ECP-reduced charge once `mol.nucprop` is set; every atom's mass is now given explicitly. Frequency jobs that combined both are worth redoing.
+- **Wrong geometry, up to 5.1.1: running a job while the frequency viewer showed a mode, or played its animation, submitted the displaced geometry.** Run now closes the viewer first, which puts the editor's structure back.
+- Rigid scans keep the points already computed when Stop is pressed or a point fails, as relaxed scans do; the CSV and trajectory used to be lost.
+- The TDDFT table opens when a state has no excitation energy (saved as null), showing "n/a".
+- Exporting a frequency GIF now reports when no frame could be captured instead of doing nothing.
+- A finished signal from an older calculation thread is now ignored by comparing the worker itself; the previous `sender()` check never fired through queued callbacks.
+- Restricted open shell: the doubly occupied orbitals below the SOMOs are now named from the highest of them (SOMO, SOMO-1, HOMO, HOMO-1, ...) in the orbital list, the energy diagram and cube file names; the highest was "HOMO-2" under two SOMOs.
+
 ## 5.1.1 — 2026-12-13
 
 Scientific accuracy and state-integrity fixes from full-codebase audit (#22):

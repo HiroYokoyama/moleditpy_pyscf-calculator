@@ -695,6 +695,11 @@ class FreqVisualizer(QWidget):
                     disposal=2,
                 )
                 QMessageBox.information(self, "Success", f"Saved GIF to {file_path}")
+            else:
+                logger.warning("Frequency GIF: no frame captured for %s", file_path)
+                QMessageBox.warning(
+                    self, "Error", "Failed to capture frames: the GIF was not saved."
+                )
 
         except Exception as e:  # noqa: BLE001 -- Qt slot: an escaping exception aborts the host app (PySide6)
             QMessageBox.critical(

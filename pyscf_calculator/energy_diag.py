@@ -633,7 +633,11 @@ class EnergyDiagramDialog(QDialog):
                 n_above = sum(1 for j in named_somos if j > i_orig)
                 return "SOMO" if n_above == 0 else f"SOMO-{n_above}"
             if i_orig <= homo_idx:
-                diff = homo_idx - i_orig
+                # below the SOMOs, doubly occupied levels count from the
+                # highest of them (SOMO, SOMO-1, HOMO, HOMO-1, ...)
+                diff = sum(
+                    1 for j in range(i_orig + 1, homo_idx + 1) if j not in named_somos
+                )
                 return "HOMO" if diff == 0 else f"HOMO-{diff}"
             diff = i_orig - (homo_idx + 1)
             return "LUMO" if diff == 0 else f"LUMO+{diff}"
