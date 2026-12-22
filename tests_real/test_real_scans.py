@@ -10,7 +10,16 @@ pyscf = pytest.importorskip("pyscf")
 pytest.importorskip("rdkit")
 pytest.importorskip("PySide6.QtCore")
 
-from conftest import XYZ_H2, XYZ_H2O, XYZ_OH, load_plugin_modules
+from conftest import (
+    XYZ_H2,
+    XYZ_H2O,
+    XYZ_H2O2,
+    XYZ_OH,
+    check_scan_geometry,
+    frame_coords,
+    load_plugin_modules,
+    measure,
+)
 from pyscf import gto, scf
 
 
@@ -37,10 +46,40 @@ def test_rigid_distance_scan_energies_are_single_points(run_job):
     pts = res.results["scan_results"]
     traj = res.results["scan_trajectory"]
     assert [round(p["value"], 6) for p in pts] == [0.6, 0.75, 0.9]
+    check_scan_geometry(res, params, abs_tol=1e-5)
     for p, frame in zip(pts, traj):
         assert p["converged"]
         assert p["energy"] == pytest.approx(_energy(scf.RHF, frame), abs=1e-7)
     assert all(r["Converged"] == "yes" for r in _csv_rows(res))
+
+
+# (atoms, start, end, tolerance, atoms that must not move)
+RIGID_H2O2 = [
+    ([0, 1], 1.40, 1.60, 1e-5, [0, 2]),
+    ([0, 1, 3], 95.0, 115.0, 1e-3, [0, 1, 2]),
+    ([2, 0, 1, 3], 60.0, 150.0, 1e-3, [0, 1, 2]),
+]
+
+
+@pytest.mark.parametrize("atoms,start,end,tol,fixed", RIGID_H2O2)
+def test_rigid_scan_moves_only_what_it_should(atoms, start, end, tol, fixed, run_job):
+    """HO-OH: the scanned coordinate is where it was asked for, the atoms on its
+    near side stay put, and every other bond keeps its length."""
+    kind = {2: "Dist", 3: "Angle", 4: "Dihedral"}[len(atoms)]
+    params = {"type": kind, "atoms": atoms, "start": start, "end": end, "steps": 3}
+    res = run_job(XYZ_H2O2, job_type="Rigid Surface Scan", scan_params=params)
+    assert not res.errors, res.errors
+    check_scan_geometry(res, params, abs_tol=tol)
+    begin = frame_coords(XYZ_H2O2)
+    for frame in res.results["scan_trajectory"]:
+        coords = frame_coords(frame)
+        np.testing.assert_allclose(coords[fixed], begin[fixed], atol=1e-6)
+        assert not np.allclose(coords[3], begin[3], atol=1e-3)
+        for bond in ([0, 1], [0, 2], [1, 3]):
+            if bond != atoms:
+                assert measure(coords, bond) == pytest.approx(
+                    measure(begin, bond), abs=1e-5
+                )
 
 
 def test_relaxed_angle_scan_hits_targets_and_reports_true_energies(run_job):
@@ -57,6 +96,7 @@ def test_relaxed_angle_scan_hits_targets_and_reports_true_energies(run_job):
     assert not res.errors, res.errors
     pts = res.results["scan_results"]
     assert len(pts) == 2
+    check_scan_geometry(res, params, abs_tol=0.05)
     for p, target, frame in zip(pts, (100.0, 110.0), res.results["scan_trajectory"]):
         assert p["value"] == pytest.approx(target, abs=0.05)
         assert p["energy"] == pytest.approx(_energy(scf.RHF, frame), abs=1e-6)
