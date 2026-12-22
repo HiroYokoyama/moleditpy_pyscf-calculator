@@ -174,13 +174,14 @@ def test_optimization_finish_loads_the_optimized_structure(
 
     d = _result_dir(tmp_path, "opt", "Geometry Optimization")
     loader[str(d / "pyscf.chk")] = _rhf_result()
-    edited = Chem.MolFromXYZBlock(XYZ_EDITED)
+    edited = Chem.MolFromXYZBlock(XYZ_RESULT.replace("0.757", "0.800"))
     context.current_molecule = edited
     tab = dialog.vis_tab
     tab.on_calculation_finished({"out_dir": str(d), "optimized_xyz": XYZ_RESULT})
     _settle(app, tab)
     assert context.current_molecule is not edited
-    assert context.current_molecule.GetNumAtoms() == 3
+    y = context.current_molecule.GetConformer().GetAtomPosition(1).y
+    assert abs(y - 0.757) < 1e-6
     assert tab.btn_load_geom.isEnabled()
     assert "optimized from" in tab.lbl_struct_source.text()
 

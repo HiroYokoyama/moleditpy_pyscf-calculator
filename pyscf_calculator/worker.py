@@ -644,6 +644,11 @@ def _log_to_file(worker, text):
         worker.log_signal.emit(text)
 
 
+# {"status": "running" | "completed" | "stopped" | "failed", "opt_converged":
+# bool for an optimization}; folders of older versions do not have it.
+_JOB_STATUS_FILE = "job_status.json"
+
+
 class _FrequencySkipped(Exception):
     """Frequency analysis deliberately not run (reported, not an error)."""
 
@@ -664,6 +669,7 @@ class PySCFWorker(QThread):
         # clean termination between SCF steps / scan iterations.
         self._stop_requested = False
         self._stream = None  # Will hold StreamToSignal so GUI can invalidate it
+        self._job_status = None
 
     def _parse_spin_2s(self) -> int:
         """Return 2S from the spin multiplicity stored in config."""
@@ -1068,11 +1074,31 @@ class PySCFWorker(QThread):
         try:
             self.out_dir = self._make_job_dir()
             log_file = os.path.join(self.out_dir, "pyscf.out")
-            with redirected_output(self, log_file) as stream:
-                self._run_job(stream)
+            # Stays "running" in the folder if the process dies.
+            self._write_job_status("running")
+            try:
+                with redirected_output(self, log_file) as stream:
+                    self._run_job(stream)
+            finally:
+                if self._job_status == "running":
+                    self._write_job_status(
+                        "stopped" if self._stop_requested else "failed"
+                    )
         except Exception as e:  # noqa: BLE001 -- thread boundary: report, never raise
             if not self._stop_requested:
                 self.error_signal.emit(str(e) + "\n" + traceback.format_exc())
+
+    def _write_job_status(self, status, **extra):
+        """Record in the job folder how the job ended: the checkpoint of an
+        unfinished optimization holds one of its intermediate geometries."""
+        self._job_status = status
+        path = os.path.join(self.out_dir, _JOB_STATUS_FILE)
+        try:
+            with open(path + ".tmp", "w", encoding="utf-8") as fh:
+                json.dump({"status": status, **extra}, fh)
+            os.replace(path + ".tmp", path)
+        except OSError as exc:
+            logger.warning("job status %r not written to %s: %s", status, path, exc)
 
     def _make_job_dir(self):
         """A fresh job_<n> directory under the configured output root."""
@@ -1143,6 +1169,8 @@ class PySCFWorker(QThread):
         try:
             if "Scan" in job_type:
                 self._run_scan_job(mol, mf, job_type)
+                if self.config.get("scan_params") and not self._stop_requested:
+                    self._write_job_status("completed")
                 return
 
             results = {}
@@ -2168,6 +2196,10 @@ class PySCFWorker(QThread):
             }
         )
         self._log(f"Checkpoint saved to: {chk_path}\n")
+        converged = results.get("opt_converged")
+        self._write_job_status(
+            "completed", **({} if converged is None else {"opt_converged": converged})
+        )
         self.result_signal.emit(results)
         self.finished_signal.emit()
 
@@ -3033,6 +3065,7 @@ class LoadWorker(QThread):
                 if k in ("freq_data", "thermo_data")
             },
             "properties.json": self._read_json,
+            _JOB_STATUS_FILE: lambda p: {"job_status": self._read_json(p)},
         }
         for name, loader in loaders.items():
             path = os.path.join(base_dir, name)

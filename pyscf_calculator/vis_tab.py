@@ -51,7 +51,12 @@ def _teardown(action, what):
 try:
     from .energy_diag import EnergyDiagramDialog
     from .scan_results import ScanResultDialog
-    from .utils import default_isovalue, read_xyz_frames, update_molecule_from_xyz
+    from .utils import (
+        default_isovalue,
+        has_atoms_of_xyz,
+        read_xyz_frames,
+        update_molecule_from_xyz,
+    )
     from .vis import CubeVisualizer, MappedVisualizer
     from .worker import LoadWorker, PropertyWorker
 except ImportError:
@@ -63,6 +68,7 @@ except ImportError:
     EnergyDiagramDialog = None
     update_molecule_from_xyz = None
     read_xyz_frames = None
+    has_atoms_of_xyz = None
     default_isovalue = None
 
 try:
@@ -84,6 +90,7 @@ class VisTab(QWidget):
         self.thermo_data = None
         self.last_out_dir = None
         self.optimized_xyz = None
+        self._geom_source = ""  # where optimized_xyz comes from
 
         # Visualizers
         self.visualizer = CubeVisualizer(self.context.get_main_window())
@@ -552,14 +559,25 @@ class VisTab(QWidget):
         # Only an optimization produces a structure worth putting back into
         # the editor; a single point / frequency / TDDFT result holds the
         # input geometry, and loading it would undo the user's edits.
+        is_new_opt = getattr(self, "_pending_is_opt", False)  # just calculated
         is_opt = bool(
             result_data.get("optimized_xyz", None)
-            or getattr(self, "_pending_is_opt", False)
+            or is_new_opt
             or self._is_optimization_folder(self.last_out_dir)
         )
         result_xyz = result_data.get("loaded_xyz", None) or result_data.get(
             "optimized_xyz", None
         )
+        folder_name = where = "Result (Unknown)"
+        if self.last_out_dir:
+            full_path = os.path.abspath(self.last_out_dir)
+            folder_name = os.path.basename(full_path)
+            where = f"{folder_name} ({full_path})"
+        self._geom_source = f"optimized from {where}"
+        problem = self._job_problem(result_data.get("job_status"))
+        if problem:
+            self._geom_source = f"{where}, {problem}"
+            self.log(f"\nWARNING: {folder_name}: {problem}.")
         if result_xyz:
             # Kept for an explicit manual load, which shows the result's
             # structure whatever the job was.
@@ -605,6 +623,27 @@ class VisTab(QWidget):
         self.parent_dialog.save_settings()
 
         should_update_geom = getattr(self, "loading_update_struct", True)
+        if is_opt and should_update_geom and self.optimized_xyz:
+            not_applied = None
+            if is_new_opt:
+                # update_geometry replaces a molecule with other atoms.
+                if not has_atoms_of_xyz(
+                    self.context.current_molecule, self.optimized_xyz
+                ):
+                    not_applied = "the molecule in the editor was changed during the run"
+            elif problem:
+                not_applied = problem
+            if not_applied:
+                should_update_geom = False
+                self.log(
+                    f"The structure in the editor was kept: {not_applied}. Use "
+                    "'Load Optimized Structure' to replace it with the geometry of "
+                    "this result, which its orbitals and cubes belong to."
+                )
+                self.lbl_struct_source.setText(
+                    f"Structure Source: {self.parent_dialog.struct_source} "
+                    f"[{folder_name} not loaded: {not_applied}]"
+                )
         if should_update_geom and self.optimized_xyz:
 
             def update_and_finalize():
@@ -618,17 +657,7 @@ class VisTab(QWidget):
                 self._pending_is_opt = False
 
                 if is_opt:
-                    if self.chkfile_path:
-                        chk_abs = os.path.abspath(self.chkfile_path)
-                        full_path = os.path.dirname(chk_abs)
-                        basename = os.path.basename(full_path)
-                        src_str = f"optimized from {basename} ({full_path})"
-                    else:
-                        src_str = "optimized from Result (Unknown)"
-
-                    self.parent_dialog.struct_source = src_str
-                    self.lbl_struct_source.setText(f"Structure Source: {src_str}")
-                    self.parent_dialog.save_settings()
+                    self._show_geom_source()
 
                     # Ensure project is marked as modified so settings are saved
                     self.context.mark_project_modified()
@@ -673,6 +702,28 @@ class VisTab(QWidget):
                 else None
             ),
         )
+
+    def _show_geom_source(self):
+        """The editor now holds the loaded optimization's geometry."""
+        self.parent_dialog.struct_source = self._geom_source
+        self.lbl_struct_source.setText(f"Structure Source: {self._geom_source}")
+        self.parent_dialog.save_settings()
+
+    @staticmethod
+    def _job_problem(job_status):
+        """What is wrong with a job folder according to its job_status.json,
+        or None (also for folders of older versions, which have none)."""
+        if not job_status:
+            return None
+        status = job_status.get("status")
+        if status != "completed":
+            return {
+                "stopped": "job STOPPED before it completed",
+                "failed": "job FAILED before it completed",
+            }.get(status, "job DID NOT COMPLETE (interrupted, or still running)")
+        if job_status.get("opt_converged") is False:
+            return "optimization NOT CONVERGED"
+        return None
 
     @Slot()
     def _on_load_thread_finished(self):
@@ -1465,8 +1516,9 @@ class VisTab(QWidget):
     def load_optimized_geometry(self):
         if self.optimized_xyz:
             self.update_geometry(self.optimized_xyz)
+            self._show_geom_source()
             QMessageBox.information(
-                self, "Success", "Geometry updated with optimized structure."
+                self, "Success", f"Geometry updated: {self._geom_source}."
             )
 
     def update_geometry(self, xyz):

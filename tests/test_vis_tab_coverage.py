@@ -395,6 +395,7 @@ def _make_vis_tab(**overrides):
     vt.freq_data = None
     vt.thermo_data = None
     vt.optimized_xyz = None
+    vt._geom_source = ""
     vt.prop_worker = None
     vt.load_worker = None
     vt.visualizer = MagicMock()
