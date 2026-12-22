@@ -113,8 +113,8 @@ class _FakeSpinBox:
     def __init__(self, *a, **k):
         self._v = 0
 
-    def setRange(self, *a):
-        pass
+    def setRange(self, lo, hi):
+        self.range = (lo, hi)
 
     def setSingleStep(self, *a):
         pass
@@ -124,6 +124,9 @@ class _FakeSpinBox:
 
     def setFixedWidth(self, *a):
         pass
+
+    def setToolTip(self, text):
+        self.tooltip = text
 
     def setValue(self, v):
         self._v = v
@@ -372,6 +375,11 @@ class TestInitUiRealPath(unittest.TestCase):
         self.assertIsNotNone(fv.spin_amp)
         self.assertIsNotNone(fv.btn_play)
         self.assertIsNotNone(fv.btn_gif)
+
+    def test_freq_scale_says_it_is_display_only_and_excludes_zero(self):
+        spin = _make_fv_full_init([500.0]).spin_freq_scale
+        self.assertIn("unscaled", spin.tooltip)
+        self.assertGreater(spin.range[0], 0.0)
 
     def test_populate_list_runs_update_list_and_spectrum(self):
         # Real populate_list() delegates to update_list_and_spectrum(); the
@@ -918,6 +926,26 @@ class TestSaveAsGifFullPath(unittest.TestCase):
         self.assertFalse(fv._gif_saving)
         last = conf.SetPositions.call_args[0][0]
         np.testing.assert_array_equal(last, fv.base_coords)
+
+    def test_a_60_fps_animation_exports_a_delay_viewers_honour(self):
+        # below 20 ms a GIF plays at about 10 FPS
+        class ClampingSpinBox(_FakeSpinBox):
+            def setValue(self, v):
+                super().setValue(min(max(v, self.range[0]), self.range[1]))
+
+        for fps, delay in ((60, 20), (20, 50)):
+            fv, _plotter = self._fv_ready()
+            fv.spin_fps.value.return_value = fps
+            image = MagicMock()
+            with (
+                patch.object(_mod, "QSpinBox", ClampingSpinBox),
+                patch.object(_mod, "Image", image, create=True),
+            ):
+                self._export(fv, None)
+            frame = image.fromarray.return_value.convert.return_value
+            if not frame.save.called:  # transparent frames are converted twice
+                frame = frame.convert.return_value
+            self.assertEqual(frame.save.call_args.kwargs["duration"], delay)
 
     def test_a_second_export_does_not_start_inside_the_first(self):
         fv, plotter = self._fv_ready()

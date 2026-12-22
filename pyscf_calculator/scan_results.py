@@ -49,6 +49,10 @@ try:
 except ImportError:
     HAS_PIL = False
 
+# A GIF stores its frame delay in 1/100 s, and viewers play a delay below
+# 2/100 s as 10 FPS: 50 FPS is the fastest that plays as asked.
+GIF_MAX_FPS = 50
+
 
 def _same_atoms_new_coords(current, frame):
     """A copy of current (bonds, charges, radicals kept) with frame's
@@ -717,7 +721,7 @@ class ScanResultDialog(QDialog):
         form = QFormLayout(dialog)
 
         spin_fps = QSpinBox()
-        spin_fps.setRange(1, 60)
+        spin_fps.setRange(1, GIF_MAX_FPS)
         spin_fps.setValue(10)  # Default 10 FPS
 
         chk_transparent = QCheckBox()

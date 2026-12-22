@@ -40,6 +40,10 @@ try:
 except ImportError:
     HAS_PIL = False
 
+# A GIF stores its frame delay in 1/100 s, and viewers play a delay below
+# 2/100 s as 10 FPS: 50 FPS is the fastest that plays as asked.
+GIF_MAX_FPS = 50
+
 
 def _kabsch_rotation(coords, ref):
     """Rotation matrix R (3x3) and centroids so that
@@ -278,7 +282,11 @@ class FreqVisualizer(QWidget):
         freq_scale_layout = QHBoxLayout()
         freq_scale_layout.addWidget(QLabel("Freq Scale:"))
         self.spin_freq_scale = QDoubleSpinBox()
-        self.spin_freq_scale.setRange(0.0, 2.0)
+        self.spin_freq_scale.setToolTip(
+            "Display only: scales the listed frequencies and the IR spectrum. "
+            "The thermodynamic properties always use the unscaled frequencies."
+        )
+        self.spin_freq_scale.setRange(0.5, 2.0)
         self.spin_freq_scale.setValue(1.0)
         self.spin_freq_scale.setSingleStep(0.001)
         self.spin_freq_scale.setDecimals(4)
@@ -582,7 +590,7 @@ class FreqVisualizer(QWidget):
         form = QFormLayout(dialog)
 
         spin_fps = QSpinBox()
-        spin_fps.setRange(1, 60)
+        spin_fps.setRange(1, GIF_MAX_FPS)
         spin_fps.setValue(self.spin_fps.value())
 
         # Check standard transparency preference

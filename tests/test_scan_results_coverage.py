@@ -1127,6 +1127,17 @@ class TestSaveGif(unittest.TestCase):
             dlg.save_gif()
         return image, box, toggle
 
+    def test_the_fastest_gif_offered_has_a_delay_viewers_honour(self):
+        # below 20 ms a GIF plays at about 10 FPS
+        dlg = self._make_dlg(trajectory=["a"])
+        spin = MagicMock()
+        spin.value.side_effect = lambda: spin.setRange.call_args[0][1]
+        with patch.object(sr_mod, "QSpinBox", return_value=spin):
+            image, box, _toggle = self._export(dlg)
+        box.information.assert_called_once()
+        saves = [c for c in image.mock_calls if c[0].endswith(".save")]
+        self.assertEqual([c.kwargs["duration"] for c in saves], [20])
+
     def test_a_canceled_export_is_not_reported_as_saved(self):
         dlg = self._make_dlg(trajectory=["a", "b", "c"])
         image, box, _toggle = self._export(dlg, cancel_after=2)
