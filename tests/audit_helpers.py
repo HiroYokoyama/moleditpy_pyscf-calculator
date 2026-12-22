@@ -25,7 +25,7 @@ def load_module(monkeypatch, name):
     core.Signal = lambda *args: MagicMock()
     monkeypatch.setitem(sys.modules, "PySide6.QtCore", core)
     monkeypatch.setitem(sys.modules, "PySide6.QtGui", types.SimpleNamespace(QColor=MagicMock()))
-    for dependency in ("pyscf", "pyscf.scf", "pyscf.dft", "pyscf.gto", "pyscf.solvent", "rdkit", "rdkit.Chem", "pyvista"):
+    for dependency in ("pyscf", "pyscf.scf", "pyscf.dft", "pyscf.gto", "pyscf.solvent", "rdkit", "rdkit.Chem", "rdkit.Geometry", "pyvista"):
         monkeypatch.setitem(sys.modules, dependency, MagicMock())
     module_name = f"{package_name}.{name}"
     path = Path(package.__path__[0]) / f"{name}.py"

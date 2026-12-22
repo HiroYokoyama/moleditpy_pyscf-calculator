@@ -450,10 +450,19 @@ class TestLoadSettingsHistoryAndAutoLoad(unittest.TestCase):
 
         dlg.load_settings()
 
-        self.assertEqual(len(dlg.calc_history), 1)
-        self.assertTrue(
-            os.path.isabs(dlg.calc_history[0]) or "proj" in dlg.calc_history[0]
-        )
+        self.assertEqual(dlg.calc_history, [os.path.join("proj", "rel_result")])
+
+    def test_absolute_history_is_kept_as_it_is(self):
+        dlg = self._make_dlg_for_load_settings()
+        dlg.context = MagicMock()
+        mw = dlg.context.get_main_window.return_value
+        mw.init_manager.current_file_path = os.path.join("proj", "file.pmeprj")
+        absolute = os.path.abspath("elsewhere")
+        dlg.settings = {"calc_history": [absolute]}
+
+        dlg.load_settings()
+
+        self.assertEqual(dlg.calc_history, [absolute])
 
     def test_history_relpath_exception_keeps_raw_path(self):
         dlg = self._make_dlg_for_load_settings()
@@ -573,11 +582,6 @@ class TestUpdateInternalStateExceptionPaths(unittest.TestCase):
         self.assertEqual(dlg.settings["calc_history"], ["/abs/history/path"])
 
     def test_relative_out_dir_uses_relative_history(self):
-        # NOTE: tests/test_calc_tab.py's helper permanently monkeypatches the
-        # real os.path.isabs() to always return True (it does
-        # `_calc_tab_mod.os.path = os.path` then rebinds `.isabs` on that
-        # shared object). Force the correct "relative" evaluation here
-        # regardless of prior test-order pollution.
         dlg = self._make_dlg()
         dlg.calc_history = [os.path.join("proj", "results", "run1")]
         mw = MagicMock()
@@ -585,8 +589,7 @@ class TestUpdateInternalStateExceptionPaths(unittest.TestCase):
         dlg.context = MagicMock()
         dlg.context.get_main_window.return_value = mw
 
-        with patch.object(_gui_mod.os.path, "isabs", return_value=False):
-            dlg.update_internal_state()
+        dlg.update_internal_state()
 
         self.assertEqual(
             dlg.settings["calc_history"], [os.path.join("results", "run1")]

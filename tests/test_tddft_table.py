@@ -87,6 +87,10 @@ tddft_mod = _load_module_direct(
     os.path.join("pyscf_calculator", "tddft_table.py"),
     "pyscf_calculator_tddft_table_under_test",
 )
+# The stubs are the MagicMock class itself; tests that set .critical (say) on it
+# would change every mock of the run, so give this module its own instances.
+tddft_mod.QMessageBox = MagicMock()
+tddft_mod.QFileDialog = MagicMock()
 TddftTable = tddft_mod.TddftTable
 
 

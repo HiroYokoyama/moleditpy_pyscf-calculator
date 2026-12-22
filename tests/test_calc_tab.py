@@ -8,7 +8,7 @@ import os
 import sys
 import types
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 
 def _load_module_direct(relpath, module_name):
@@ -197,7 +197,8 @@ class TestCalcTabConfig(unittest.TestCase):
         self.tab.basis_combo.currentText.return_value = kwargs.get("basis", "sto-3g")
         self.tab.charge_input.currentText.return_value = kwargs.get("charge", "0")
         self.tab.spin_input.currentText.return_value = kwargs.get("spin", "0")
-        self.tab.out_dir_edit.text.return_value = "/mock/dir"
+        out_dir = os.path.abspath("mock_results")
+        self.tab.out_dir_edit.text.return_value = out_dir
 
         self.tab.nstates_input.value.return_value = kwargs.get("nstates", 3)
         self.tab.spin_threads.value.return_value = kwargs.get("threads", 4)
@@ -215,19 +216,18 @@ class TestCalcTabConfig(unittest.TestCase):
 
         # Inject PySCFWorker explicitly so calc_tab doesn't think it's None due to the missing pyscf stub
         MockWorker = MagicMock()
-        _calc_tab_mod.PySCFWorker = MockWorker
-        _calc_tab_mod.rdkit_to_xyz = lambda m: "H 0 0 0"
-        _calc_tab_mod.os = MagicMock()
-        _calc_tab_mod.os.path = os.path  # Keep path functions working
-        _calc_tab_mod.os.path.isabs = lambda p: True
+        with (
+            patch.object(_calc_tab_mod, "PySCFWorker", MockWorker),
+            patch.object(_calc_tab_mod, "rdkit_to_xyz", lambda m: "H 0 0 0"),
+            patch.object(_calc_tab_mod.os, "makedirs") as makedirs,
+        ):
+            self.tab.run_calculation()
 
-        self.tab.run_calculation()
-
-        if MockWorker.called:
-            args, _ = MockWorker.call_args
-            _xyz_str, config = args
-            return config
-        return None
+        makedirs.assert_called_once_with(out_dir, exist_ok=True)
+        MockWorker.assert_called_once()
+        _xyz_str, config = MockWorker.call_args[0]
+        self.assertEqual(config["out_dir"], out_dir)
+        return config
 
     def test_build_config_standard_dft(self):
         config = self._run_calc_and_get_config()

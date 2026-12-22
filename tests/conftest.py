@@ -10,6 +10,12 @@ goes under one directory that is removed when the session ends.
 import os
 import shutil
 import tempfile
+from unittest.mock import MagicMock
+
+import pytest
+
+# As they were before any test module was imported.
+_SHARED = {obj: dict(vars(obj)) for obj in (os, os.path, shutil, MagicMock)}
 
 # Python falls back to os.getcwd() -- the repository -- when no temp directory
 # is usable; keep a run out of the source tree in that case too.
@@ -27,6 +33,26 @@ for _name in ("TMP", "TEMP", "TMPDIR"):
 
 def pytest_sessionfinish(session, exitstatus):
     shutil.rmtree(_SESSION_TMP, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def _shared_objects_are_left_as_found():
+    """A test that rebinds os.path.isabs or MagicMock.warning (say) without
+    restoring it changes what every later test checks: one did, and a check of
+    relative result paths passed whatever the code did. Use mock.patch or
+    monkeypatch instead."""
+    yield
+    changed = []
+    for obj, found in _SHARED.items():
+        now = dict(vars(obj))
+        for name in now.keys() - found.keys():
+            changed.append(f"{obj.__name__}.{name}")
+            delattr(obj, name)
+        for name, value in found.items():
+            if now.get(name) is not value:
+                changed.append(f"{obj.__name__}.{name}")
+                setattr(obj, name, value)
+    assert not changed, f"left replaced for the rest of the run: {changed}"
 
 
 # Unit suites use synchronous Qt doubles; native delivery is tested in subprocesses.
