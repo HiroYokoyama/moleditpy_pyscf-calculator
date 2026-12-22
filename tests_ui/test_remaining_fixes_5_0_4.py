@@ -187,19 +187,22 @@ def test_settings_that_cannot_be_restored_are_reported(plugin, dialog):
     assert "job_type" in dialog.calc_tab.log_text.toPlainText()
 
 
-def test_project_load_refreshes_an_open_dialog(plugin, dialog):
+def test_project_load_refreshes_an_open_dialog(plugin, dialog, app):
     init = plugin("__init__")
     ctx = MagicMock()
     ctx.get_window.return_value = dialog
     init.initialize(ctx)
     dialog.settings = init.PLUGIN_SETTINGS  # as show_dialog builds it
     load = ctx.register_load_handler.call_args[0][0]
+    dialog.show()
     dialog.calc_tab.basis_combo.setCurrentText("sto-3g")
     load({"basis": "6-31g"})
+    app.processEvents()  # applied once the host has finished opening it
     assert dialog.calc_tab.basis_combo.currentText() == "6-31g"
     dialog.calc_tab.worker = object()  # a running calculation is left alone
     try:
         load({"basis": "sto-3g"})
+        app.processEvents()
         assert dialog.calc_tab.basis_combo.currentText() == "6-31g"
     finally:
         dialog.calc_tab.worker = None

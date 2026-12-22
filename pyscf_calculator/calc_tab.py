@@ -749,9 +749,6 @@ class CalcTab(QWidget):
             )
             return
 
-        self.parent_dialog.btn_load_geom.setEnabled(False)
-        self.parent_dialog.optimized_xyz = None
-
         if PySCFWorker is None:
             self.log("Error: Could not import PySCFWorker. Check installation.")
             return
@@ -891,6 +888,12 @@ class CalcTab(QWidget):
             self.log("Calculation stopped.")
         self.worker = None
         self.cleanup_ui_state()
+        # A project opened during the run waited for the worker to exit.
+        apply_pending = getattr(
+            getattr(self, "parent_dialog", None), "apply_pending_settings", None
+        )
+        if apply_pending is not None:
+            apply_pending()
 
     def log(self, message):
         self.log_text.append(message)
@@ -905,8 +908,14 @@ class CalcTab(QWidget):
         cursor.insertText(text)
         self.log_text.setTextCursor(cursor)
 
+    def _stop_was_requested(self):
+        """A signal emitted just before Stop is still delivered after it."""
+        return getattr(self.worker, "_stop_requested", False) is True
+
     @Slot()
     def on_finished(self):
+        if self._stop_was_requested():
+            return
         self.parent_dialog.update_internal_state()
 
         if self.context:
@@ -925,6 +934,8 @@ class CalcTab(QWidget):
 
     @Slot(str)
     def on_error(self, err_msg):
+        if self._stop_was_requested():
+            return
         self.log(f"\nERROR: {err_msg}")
         QMessageBox.critical(self, "Calculation Error", err_msg)
         self.cleanup_ui_state()
