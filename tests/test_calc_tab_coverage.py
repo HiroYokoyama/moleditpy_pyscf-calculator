@@ -188,7 +188,7 @@ class TestSetupUI(unittest.TestCase):
         with patch.object(_calc_tab_mod.QTimer, "singleShot") as mock_single_shot:
             tab = CalcTab(parent, context, {})
         mock_single_shot.assert_called_once()
-        self.assertEqual(mock_single_shot.call_args[0][1], tab.auto_detect_charge_spin)
+        self.assertEqual(mock_single_shot.call_args[0][1], tab._auto_detect_on_open)
 
 
 class _BaseTabTest(unittest.TestCase):

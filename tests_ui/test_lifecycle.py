@@ -1,7 +1,10 @@
 """Closing, Esc, Stop and opening a project while a calculation runs, with real
 Qt widgets and threads (stand-in version: tests/test_regression_lifecycle.py)."""
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -185,6 +188,108 @@ def test_settings_survive_closing_and_reopening(host):
     host.menu()
     assert host.dialog() is not first
     assert host.dialog().calc_tab.method_combo.currentText() == "UKS"
+
+
+def _reopen_after_auto_detect(host, app):
+    """Close and reopen the dialog, with the Auto Detect run on opening."""
+    host.dialog().close()
+    host.menu()
+    detected = time.monotonic() + 0.3
+    pump_until(app, lambda: time.monotonic() > detected)
+    return host.dialog().calc_tab
+
+
+def test_auto_detect_on_opening_keeps_a_chosen_uks(host, app):
+    # the fixture's H2 has an even number of electrons
+    host.dialog().calc_tab.method_combo.setCurrentText("UKS")
+    tab = _reopen_after_auto_detect(host, app)
+    assert tab.method_combo.currentText() == "UKS"
+    tab.btn_auto_detect.click()  # asked for: may change the method
+    assert tab.method_combo.currentText() == "RKS"
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_uks_set_for_a_radical_does_not_stick(host, app, context, confirmed):
+    from rdkit import Chem
+
+    h2 = context.current_molecule
+    context.current_molecule = Chem.MolFromXYZBlock("1\nH\nH 0 0 0\n")
+    tab = _reopen_after_auto_detect(host, app)
+    assert tab.method_combo.currentText() == "UKS"
+    if confirmed:  # picked again by the user: now their choice
+        tab.method_combo.activated.emit(tab.method_combo.currentIndex())
+    context.current_molecule = h2
+    tab = _reopen_after_auto_detect(host, app)
+    assert tab.method_combo.currentText() == ("UKS" if confirmed else "RKS")
+
+
+_QUIT_SCRIPT = """
+import atexit, faulthandler, sys, time, types
+from unittest.mock import MagicMock
+sys.path.insert(0, sys.argv[1])
+import conftest
+from PySide6.QtCore import QThread, QTimer, Signal
+from PySide6.QtWidgets import QApplication, QMainWindow
+from rdkit import Chem
+
+package = types.ModuleType("_quit_plugin")
+package.__path__ = [sys.argv[2]]
+sys.modules["_quit_plugin"] = package
+import _quit_plugin._qt_callbacks as callbacks
+import _quit_plugin.calc_tab as calc_tab
+import _quit_plugin.gui as gui
+
+class Worker(QThread):  # one long step, deaf to Stop
+    log_signal = Signal(str)
+    result_signal = Signal(dict)
+    error_signal = Signal(str)
+    finished_signal = Signal()
+    _stop_requested = False
+    _stream = None
+    def __init__(self, *args):
+        super().__init__()
+    def run(self):
+        while not (self._stop_requested and sys.argv[4] == "obeys"):
+            time.sleep(0.001)
+
+callbacks._QUIT_WAIT_S = 0.5
+calc_tab.PySCFWorker = Worker
+gui._defaults_path = lambda: sys.argv[3] + "/none.json"
+app = QApplication([])
+mw = QMainWindow()
+ctx = MagicMock()
+ctx.get_main_window.return_value = mw
+ctx.current_molecule = Chem.MolFromXYZBlock("2\\nH2\\nH 0 0 0\\nH 0 0 .74\\n")
+dialog = gui.PySCFDialog(mw, ctx, settings={})
+dialog.calc_tab.out_dir_edit.setText(sys.argv[3])
+mw.show()
+dialog.show()
+def run_then_quit():
+    dialog.calc_tab.run_calculation()
+    assert dialog.calc_tab.worker.isRunning()
+    print("RUNNING", flush=True)
+    mw.close()  # the last window: quits like the host
+atexit.register(print, "OTHER HANDLERS RUN")
+faulthandler.dump_traceback_later(40, exit=True)
+QTimer.singleShot(200, run_then_quit)
+sys.exit(app.exec())
+"""
+
+
+@pytest.mark.parametrize("step", ["obeys", "outlasts"])
+def test_quitting_the_host_during_a_run_exits_cleanly(tmp_path, step):
+    here = Path(__file__).resolve().parent
+    result = subprocess.run(
+        [
+            sys.executable, "-X", "faulthandler", "-c", _QUIT_SCRIPT,
+            str(here), str(here.parent / "pyscf_calculator"), str(tmp_path), step,
+        ],
+        capture_output=True, text=True, encoding="utf-8", timeout=60,
+    )
+    assert "RUNNING" in result.stdout, result.stdout + result.stderr
+    assert result.returncode == 0, (result.returncode, result.stderr)
+    assert "Destroyed while" not in result.stderr
+    assert "OTHER HANDLERS RUN" in result.stdout
 
 
 def test_finished_signal_queued_before_stop_is_ignored(

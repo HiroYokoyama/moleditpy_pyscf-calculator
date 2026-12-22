@@ -67,4 +67,5 @@ def _connect_callback_double(signal, callback, owner=None, signature=(), cleanup
 
 _callback_module = _callback_types.ModuleType("_pyscf_callback_unit._qt_callbacks")
 _callback_module.connect_queued = _connect_callback_double
+_callback_module.guard_quit = lambda worker: None
 _callback_sys.modules[_callback_module.__name__] = _callback_module

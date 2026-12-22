@@ -303,6 +303,7 @@ class PySCFDialog(QDialog):
             return
         keys = [f[0] for f in _FIELDS if f[0] not in _NOT_IN_DEFAULTS]
         self.settings.update(_read_fields(self.calc_tab, keys))
+        self.settings["auto_method_from"] = self.calc_tab.auto_method_from
         self.settings["out_dir"] = self.calc_tab.out_dir_edit.text()
         self.settings["scan_params"] = getattr(self.calc_tab, "scan_params", None)
 
@@ -463,6 +464,7 @@ class PySCFDialog(QDialog):
         if getattr(self, "calc_tab", None) is None:
             return
         bad = _write_fields(self.calc_tab, defaults)
+        self.calc_tab.auto_method_from = None
         if bad:
             self.log(_mismatch_message(bad, "default"))
         self.calc_tab.out_dir_edit.setText(str(defaults["root_path"]))
@@ -511,6 +513,7 @@ class PySCFDialog(QDialog):
         s = self.settings
         if getattr(self, "calc_tab", None) is not None:
             bad = _write_fields(self.calc_tab, s)
+            self.calc_tab.auto_method_from = s.get("auto_method_from")
             if bad:
                 self.log(_mismatch_message(bad, "saved"))
             if "out_dir" in s:
@@ -576,6 +579,7 @@ class PySCFDialog(QDialog):
             return  # the controls still show the previous project
         if getattr(self, "calc_tab", None) is not None:
             self.settings.update(_read_fields(self.calc_tab))
+            self.settings["auto_method_from"] = self.calc_tab.auto_method_from
             self.settings["out_dir"] = self.calc_tab.out_dir_edit.text()
             self.settings["scan_params"] = getattr(self.calc_tab, "scan_params", None)
 
