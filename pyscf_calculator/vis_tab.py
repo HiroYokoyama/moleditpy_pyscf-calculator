@@ -441,6 +441,10 @@ class VisTab(QWidget):
 
         if not ScanResultDialog:
             raise RuntimeError("ScanResultDialog not available")
+        # The frequency window animates the molecule object the scan viewer
+        # is about to replace: close it first, while its molecule is still
+        # the document's, so that it can put the geometry back.
+        self.close_freq_window()
         old_dialog = getattr(self, "scan_dlg", None)
         if old_dialog is not None:
             _teardown(old_dialog.close, "scan_dlg.close")
@@ -1039,12 +1043,9 @@ class VisTab(QWidget):
                     if stem_norm == search_label:
                         return True
             return False
-        labels = {search_label}
-        if search_label.startswith(("HOMO", "SOMO")):
-            labels |= {"HOMO" + search_label[4:], "SOMO" + search_label[4:]}
         for bn in basenames:
             m = cls._ORBITAL_CUBE.match(bn)
-            if m and m.group(2) in spins and m.group(3).upper() in labels:
+            if m and m.group(2) in spins and m.group(3).upper() == search_label:
                 return True
         return False
 
@@ -1214,9 +1215,14 @@ class VisTab(QWidget):
             self.file_list.setCurrentItem(item)
 
     def _visualization_shown(self):
+        """Asks the plotter, not the visualizers: the frequency viewer and
+        every host redraw remove the surfaces without telling them."""
         if self.mode == "mapped":
-            return bool(self.mapped_visualizer and self.mapped_visualizer.actor)
-        return bool(self.visualizer and self.visualizer.actors)
+            vis, names = self.mapped_visualizer, ("pyscf_mapped",)
+        else:
+            vis, names = self.visualizer, ("pyscf_iso_p", "pyscf_iso_n")
+        plotter = getattr(vis, "plotter", None)
+        return plotter is not None and any(n in plotter.actors for n in names)
 
     @Slot(object)
     def _on_file_clicked(self, item):
@@ -1474,27 +1480,69 @@ class VisTab(QWidget):
             _teardown(eam.push_undo_state, "push_undo_state")
         self.log("Geometry updated.")
 
+    def _restricted_open_shell_mo(self, text):
+        """(task, item text) of a typed MO number or label for a ROHF/ROKS
+        result, where HOMO / SOMO / LUMO mean what they do in the orbital
+        list, the energy diagram and the cube names. None for any other
+        result; ("", "") when the result has no such orbital."""
+        if not self.mo_data or self.mo_data.get("type") not in ("ROKS", "ROHF"):
+            return None
+        occ = self.mo_data.get("occupations")
+        if occ is None or len(occ) == 0:
+            return None
+        if isinstance(occ[0], (list, tuple)):
+            occ = occ[0]
+        homo_idx, lumo_idx = PropertyWorker._find_homo_lumo_1d(occ)
+        labels = [
+            PropertyWorker.relative_label(i, homo_idx, lumo_idx, occ)
+            for i in range(len(occ))
+        ]
+        # "9a" / "9b": both spins share the spatial orbital
+        number = re.match(r"^(\d+)[aAbB]?$", text)
+        if number:
+            idx = int(number.group(1)) - 1
+        else:
+            name, offset = re.match(r"^([A-Z]+)([-+]\d+)?$", text.upper()).groups()
+            offset = int(offset or 0)
+            wanted = f"{name}{offset:+d}" if offset else name
+            idx = labels.index(wanted) if wanted in labels else -1
+        if not 0 <= idx < len(labels):
+            return "", ""
+        return f"MO {idx + 1}_{labels[idx]}", f"{labels[idx]} (Index {idx + 1})"
+
     def add_custom_mo(self):
         text = self.mo_input.text().strip()
         if not text:
             return
-        is_rel = re.match(r"^(HOMO|LUMO)([-+]\d+)?$", text, re.IGNORECASE)
-        is_digit = text.isdigit()
+        is_rel = re.match(r"^(HOMO|LUMO|SOMO)([-+]\d+)?$", text, re.IGNORECASE)
+        is_digit = text.isdecimal()  # int() refuses other "digits" ("²")
         is_spin_digit = re.match(r"^\d+[aAbB]$", text)  # alpha/beta spin, parsed below
 
         if not (is_digit or is_rel or is_spin_digit):
             QMessageBox.warning(
                 self,
                 "Invalid Input",
-                "Please enter a valid integer index or relative label.",
+                "Please enter an MO number (15, 15a, 15b) or a relative label "
+                "(HOMO-1, LUMO+2, SOMO).",
             )
             return
 
         display_label = text
         task_data = text
 
+        open_shell = self._restricted_open_shell_mo(text)
+        if open_shell == ("", "") or (
+            open_shell is None and text.upper().startswith("SOMO")
+        ):
+            QMessageBox.warning(
+                self, "Invalid Input", f"This result has no orbital {text}."
+            )
+            return
+
         match = re.match(r"^(\d+)([aAbB])$", text)
-        if match:
+        if open_shell:
+            task_data, display_label = open_shell
+        elif match:
             idx = int(match.group(1))
             suffix = match.group(2).lower()
             spin = "_A" if suffix == "a" else "_B"
@@ -1532,6 +1580,12 @@ class VisTab(QWidget):
         else:
             task_data = text.upper().replace(" ", "")
             display_label = task_data
+        if (
+            not match
+            and self.mo_data
+            and self.mo_data.get("type") in ("UHF", "UKS")
+        ):
+            display_label += " (Alpha)"  # what a task without a spin means
 
         for i in range(self.orb_list.count()):
             if self.orb_list.item(i).data(Qt.ItemDataRole.UserRole) == task_data:
@@ -1576,7 +1630,8 @@ class VisTab(QWidget):
 
         data = self.thermo_data
 
-        def flatten_value(v):
+        def flatten_value(v, missing=None):
+            """(value, unit); missing stands for a null inside a list."""
             if v is None:
                 return (None, None)
             if isinstance(v, (int, float, bool, str)):
@@ -1585,15 +1640,17 @@ class VisTab(QWidget):
                 if len(v) == 0:
                     return (None, None)
                 if len(v) == 1:
-                    return flatten_value(v[0])
+                    return flatten_value(v[0], missing)
                 if len(v) == 2 and isinstance(v[1], str):
-                    val, _ = flatten_value(v[0])
+                    val, _ = flatten_value(v[0], missing)
                     return (val, v[1])
                 # recurse
                 vals = []
                 unit = None
                 for i in v:
-                    val, u = flatten_value(i)
+                    val, u = flatten_value(i, missing)
+                    if val is None:
+                        val = missing
                     if val is not None:
                         vals.append(val)
                     if u:
@@ -1659,7 +1716,9 @@ class VisTab(QWidget):
 
         for k, v in data.items():
             if k not in order:
-                val, unit = flatten_value(v)
+                # A linear molecule's infinite rotational constant is stored
+                # as null (JSON has no inf).
+                val, unit = flatten_value(v, "inf" if k == "rot_const" else None)
                 add_row(row, k, val, unit or "")
                 row += 1
 
