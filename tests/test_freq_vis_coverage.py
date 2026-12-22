@@ -30,6 +30,7 @@ test_freq_vis_spectrum.py, plus:
 
 import importlib.util
 import os
+import tempfile
 import sys
 import types
 import unittest
@@ -881,6 +882,48 @@ class TestSaveAsGifFullPath(unittest.TestCase):
             # before export, once to resume (False->True) after.
             fv.save_as_gif()
         self.assertTrue(fv.is_playing)
+
+    def _export(self, fv, on_events):
+        app = MagicMock()
+        app.processEvents.side_effect = on_events
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "mode.gif")
+            with (
+                patch.object(_mod, "QApplication", app),
+                patch.object(
+                    _mod.QFileDialog, "getSaveFileName", return_value=(path, "")
+                ),
+                patch.object(_mod.time, "sleep"),
+                patch.object(_mod.QMessageBox, "information") as info_m,
+            ):
+                fv.save_as_gif()
+            return info_m
+
+    def test_closing_during_the_export_stops_it(self):
+        fv, plotter = self._fv_ready()
+        fv.base_coords = np.full((2, 3), 7.0)
+        fv.timer = MagicMock()
+        self.assertEqual(fv.is_playing, False)
+        fv.is_playing = True
+        conf = fv.mol.GetConformer()
+
+        def close():
+            if getattr(fv, "_gif_saving", False):
+                fv.cleanup()
+
+        info_m = self._export(fv, close)
+        info_m.assert_not_called()
+        plotter.screenshot.assert_not_called()
+        self.assertFalse(fv.is_playing)
+        self.assertFalse(fv._gif_saving)
+        last = conf.SetPositions.call_args[0][0]
+        np.testing.assert_array_equal(last, fv.base_coords)
+
+    def test_a_second_export_does_not_start_inside_the_first(self):
+        fv, plotter = self._fv_ready()
+        info_m = self._export(fv, fv.save_as_gif)
+        info_m.assert_called_once()
+        self.assertEqual(plotter.screenshot.call_count, 20)
 
 
 # ===========================================================================

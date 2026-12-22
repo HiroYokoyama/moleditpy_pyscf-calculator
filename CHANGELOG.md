@@ -8,7 +8,13 @@ Bugs that produced wrong results without any visible error are marked
 of them looked plausible on screen, so files and figures made with an affected
 version are worth checking.
 
-## 5.1.2 — unreleased
+## 5.1.3 — 2026-12-22
+
+- Closing the frequency viewer while it records a GIF stops the export. It kept drawing into the editor, and an animation that was playing before the export started again after closing and kept moving the molecule.
+- A second GIF export can no longer be started while one is running.
+- Canceling a scan GIF export writes no file; the frames made so far used to be saved and reported as a success.
+
+## 5.1.2 — 2026-12-16
 
 - **Wrong results, up to 5.1.1: with an isotope label (D, 13C, ...) and an ECP basis (def2-* from Rb, ma-def2-*, lanl2dz), every unlabeled atom that carries an ECP got the mass of another element** in frequencies and thermochemistry (lanl2dz Cl got nitrogen's mass, def2 I manganese's). PySCF looks up an unlisted atom's mass by its ECP-reduced charge once `mol.nucprop` is set; every atom's mass is now given explicitly. Frequency jobs that combined both are worth redoing.
 - **Wrong geometry, up to 5.1.1: running a job while the frequency viewer showed a mode, or played its animation, submitted the displaced geometry.** Run now closes the viewer first, which puts the editor's structure back.

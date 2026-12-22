@@ -560,6 +560,8 @@ class FreqVisualizer(QWidget):
     def save_as_gif(self):
         if not self.mol or not self.can_animate:
             return
+        if getattr(self, "_gif_saving", False) is True:
+            return
 
         was_playing = self.is_playing
         if self.is_playing:
@@ -625,9 +627,10 @@ class FreqVisualizer(QWidget):
         images = []
         mode = self.modes[idx]
 
-        self.reset_geometry()
-
+        self._gif_saving = True
+        self._gif_stopped = False
         try:
+            self.reset_geometry()
             # 20 frames cycle
             for i in range(20):
                 cycle_pos = i / 20.0
@@ -648,6 +651,8 @@ class FreqVisualizer(QWidget):
                 ):
                     self.mw.view_3d_manager.draw_molecule_3d(self.mol)
                     QApplication.processEvents()
+                if self._gif_stopped:
+                    return  # closed meanwhile; cleanup() restored the structure
                 time.sleep(0.05)  # Allow render to catch up
 
                 if hasattr(self.mw, "view_3d_manager") and hasattr(
@@ -707,11 +712,14 @@ class FreqVisualizer(QWidget):
             )
 
         finally:
-            self.reset_geometry()
-            if was_playing:
-                self.toggle_play()
+            self._gif_saving = False
+            if not self._gif_stopped:
+                self.reset_geometry()
+                if was_playing:
+                    self.toggle_play()
 
     def cleanup(self):
+        self._gif_stopped = True
         try:
             # Stop Timer explicitly to prevent callbacks after destruction
             if getattr(self, "timer", None) is not None and self.timer.isActive():
