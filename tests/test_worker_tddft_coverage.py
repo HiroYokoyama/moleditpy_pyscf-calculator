@@ -4,7 +4,7 @@ tests/test_worker_tddft_coverage.py
 Coverage for PySCFWorker.run() "TDDFT" job type (worker.py ~888-1030):
   - RKS/UKS dispatch -> tdscf.TDDFT; RHF/UHF -> tdscf.TDHF
   - Excitation energy / wavelength / oscillator strength extraction
-  - oscillator_strength() raising -> fallback to zeros
+  - oscillator_strength() raising -> None (n/a), with a warning
   - Text + JSON result persistence (success and save-failure warnings)
   - SCF-not-converged warning path
 """
@@ -248,11 +248,17 @@ class TestTddftResults(unittest.TestCase):
         all_logs = " ".join(str(c) for c in w.log_signal.emit.call_args_list)
         self.assertIn("not all excited states converged", all_logs)
 
-    def test_oscillator_strength_exception_falls_back_to_zero(self):
+    def test_oscillator_strength_exception_is_reported_not_zero(self):
+        # 0.0 would read as a dark state
         td = _make_td_obj([-0.9, -0.8], osc_raises=True)
-        _w, results, _out_dir, _ = _run(_base_config(), FakeMF(e_tot=-1.0), td)
+        w, results, out_dir, _ = _run(_base_config(), FakeMF(e_tot=-1.0), td)
+        self.assertEqual(len(results["tddft_data"]), 2)
         for item in results["tddft_data"]:
-            self.assertEqual(item["oscillator_strength"], 0.0)
+            self.assertIsNone(item["oscillator_strength"])
+        logs = " ".join(str(c) for c in w.log_signal.emit.call_args_list)
+        self.assertIn("oscillator strengths could not be computed", logs)
+        with open(os.path.join(out_dir, "tddft_results.txt"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read().count("n/a"), 2)
 
     def test_near_zero_excitation_has_no_wavelength(self):
         # e_ground == e_exc_tot -> exc_ev ~ 0 -> no wavelength, and a warning

@@ -1,4 +1,5 @@
 import contextlib
+import copy
 import csv
 import ctypes
 import io
@@ -74,10 +75,36 @@ _ECP_BASIS_PREFIXES = ("def2-", "ma-def2-", "lanl2")
 # from the editor or an optimizer, which leaves sigma at 1.
 _THERMO_SYMM_TOL = 1e-2
 
+# A molecule whose atoms all lie this close (Bohr) to one axis is a linear
+# rotor. PySCF wants ~1e-5: a linear molecule from an editor or an optimizer
+# (whose gradient threshold leaves soft bends up to a few 1e-2 Bohr open) then
+# loses a bending mode and gets the entropy of an asymmetric top. No bent
+# minimum comes near it (2.6 degrees for CO2).
+_LINEAR_TOL = 0.05
+
+# Refractive indices (Minnesota Solvent Descriptor Database, as in PySCF).
+# n^2 is the optical dielectric constant: the solvent's fast response in a
+# vertical excitation. PySCF uses water's for every solvent unless told.
+_REFRACTIVE_INDEX = {
+    "water": 1.3328,
+    "ethanol": 1.3611,
+    "methanol": 1.3288,
+    "acetone": 1.3588,
+    "thf": 1.4050,
+    "chloroform": 1.4459,
+    "dichloromethane": 1.4242,
+    "toluene": 1.4961,
+    "benzene": 1.5011,
+}
+
 # Largest Cartesian gradient component (Eh/Bohr) still taken as a
 # stationary point; geomeTRIC's default gmax convergence threshold.
 _STATIONARY_GMAX = 4.5e-4
 
+
+# The SCF at the optimized geometry must give the optimizer's last energy.
+# The DFT grid alone moves it by up to ~1e-5 Eh when the frame turns.
+_SAME_STATE_EH = 1e-4
 
 # Imaginary modes smaller than this (cm^-1) are treated as numerical noise.
 _IMAG_NOISE_CM = 20.0
@@ -292,6 +319,29 @@ def rotational_symmetry_number(mol, tol=_THERMO_SYMM_TOL):
         return thermo.rotational_symmetry_number(symm_mol)
     finally:
         symm_geom.TOLERANCE = old
+
+
+def linear_rotor(mol, tol=_LINEAR_TOL):
+    """(mol with its atoms moved exactly onto the molecular axis, largest
+    move in Bohr) for a linear molecule that is not exactly straight;
+    (mol, 0.0) for any other. For the rotational analysis only: the Hessian
+    and the energy stay those of the real geometry."""
+    try:
+        coords = np.asarray(mol.atom_coords(), dtype=float)
+    except (TypeError, ValueError):
+        return mol, 0.0
+    if coords.ndim != 2 or len(coords) < 3:
+        return mol, 0.0
+    center = coords.mean(axis=0)
+    axis = np.linalg.svd(coords - center)[2][0]
+    straight = center + np.outer((coords - center) @ axis, axis)
+    off = float(np.linalg.norm(coords - straight, axis=1).max())
+    if off > tol or off < 1e-9:
+        return mol, 0.0
+    return (
+        mol.set_geom_(straight, unit="Bohr", symmetry=False, inplace=False),
+        off,
+    )
 
 
 def apply_symmetry_number(t_data, sigma, temperature):
@@ -730,7 +780,28 @@ class PySCFWorker(QThread):
         """Wrap mf with ddCOSMO using the resolved eps for solvent_name."""
         mf = mf.ddCOSMO()
         mf.with_solvent.eps = self._resolve_solvent_eps(solvent_name)
+        eps_optical = self._solvent_eps_optical(solvent_name)
+        # PySCF versions without the attribute always use water's value
+        if eps_optical is not None and hasattr(mf.with_solvent, "eps_optical"):
+            mf.with_solvent.eps_optical = eps_optical
         return mf
+
+    @staticmethod
+    def _solvent_eps_optical(solvent_name):
+        """n^2 of the solvent, or None when it is not known."""
+        key = str(solvent_name or "").strip()
+        n = _REFRACTIVE_INDEX.get(key.lower())
+        if n is None:
+            try:
+                from pyscf.solvent import _solvent_data
+
+                n = _solvent_data.solvent_db[
+                    _solvent_data.resolve_solvent_name(key)
+                ][0]
+            except (ImportError, AttributeError, KeyError, ValueError, TypeError) as exc:
+                logger.info("no refractive index for solvent %r: %s", key, exc)
+                return None
+        return float(n) ** 2
 
     def _apply_mf_settings(self, mf):
         """Apply max_cycle and conv_tol from config to mf."""
@@ -805,6 +876,7 @@ class PySCFWorker(QThread):
                 logger.info("finite-difference SCF tolerance not tightened: %s", exc)
         if dipoles is not None:
             scan_cls = scan.__class__
+            log = self._log
 
             class _DipoleRecorder(scan_cls):
                 def __call__(self, mol_or_geom, **kwargs):
@@ -819,7 +891,11 @@ class PySCFWorker(QThread):
                             )
                         )
                     except Exception as exc:  # noqa: BLE001 -- intensities are optional
-                        logger.info("dipole of a displaced geometry failed: %s", exc)
+                        if not any(d is None for d in dipoles):
+                            log(
+                                "NOTE: IR intensities could not be computed (dipole "
+                                f"of a displaced geometry failed: {exc}).\n"
+                            )
                         dipoles.append(None)
                     return res
 
@@ -1183,9 +1259,8 @@ class PySCFWorker(QThread):
                 # starting geometry: the properties SCF needs a fresh mf.
                 mf = self._new_job_mf(mol, method_name, functional, chk_path)
 
-            if any(
-                k in job_type for k in ("Optimization", "Energy", "Frequency", "TDDFT")
-            ):
+                self._run_final_scf(mf, mol, method_name)
+            elif any(k in job_type for k in ("Energy", "Frequency", "TDDFT")):
                 self._run_scf(mf, mol, method_name)
             if "Frequency" in job_type:
                 self._run_frequency(mf, mol, job_type, method_name, results)
@@ -1440,6 +1515,11 @@ class PySCFWorker(QThread):
                 "    mf = mf.ddCOSMO()",
                 f"    mf.with_solvent.eps = {eps_value}  # {solvent}",
             ]
+            eps_optical = self._solvent_eps_optical(solvent)
+            if eps_optical is not None:
+                b.append(
+                    f"    mf.with_solvent.eps_optical = {eps_optical:.6f}  # n^2, for TDDFT"
+                )
         b.append(f"    mf.max_cycle = {cfg.get('max_cycle', 100)}")
         if conv_tol is not None:
             b.append(f"    mf.conv_tol = {conv_tol}")
@@ -1460,6 +1540,11 @@ class PySCFWorker(QThread):
             "    return mf",
             "",
             "",
+            *(
+                self._input_script_scan_scf(method_name)
+                if "Scan" in job_type and cfg.get("scan_params")
+                else []
+            ),
             "mol = make_mol(ATOMS)",
             "mf = make_mf(mol)",
         ]
@@ -1476,40 +1561,25 @@ class PySCFWorker(QThread):
                 "",
                 "# Geometry optimization (geomeTRIC)",
                 "from pyscf.geomopt.geometric_solver import kernel as optimize",
-                f"converged, mol = optimize(mf{', transition=True' if is_ts else ''})",
+                "last_step = {}",
+                (
+                    "converged, mol = optimize("
+                    f"mf, callback=last_step.update{', transition=True' if is_ts else ''})"
+                ),
                 "print('Optimization converged:', converged)",
                 "print(mol.tostring(format='xyz'))",
                 "mf = make_mf(mol)",
-                "run_scf(mf)",
+                "# stay on the SCF solution that was optimized",
+                "run_scf(mf, dm0=last_step['g_scanner'].base.make_rdm1())",
             ]
         if "Frequency" in job_type:
-            b += ["", "# Frequencies and thermochemistry", "from pyscf.hessian import thermo"]
-            if self._wants_numerical_hessian():
-                b += [
-                    "from pyscf.tools import finite_diff",
-                    "mf.conv_tol = min(mf.conv_tol, 1e-10)",
-                    "mf.conv_tol_grad = min(getattr(mf, 'conv_tol_grad', None) or 1e-5, 1e-6)",
-                    "hessian = finite_diff.Hessian(mf.nuc_grad_method()).kernel()",
-                ]
-            else:
-                b.append("hessian = mf.Hessian().kernel()")
-            b += [
-                "freq = thermo.harmonic_analysis(mol, hessian)",
-                "print('Frequencies (cm-1):', freq['freq_wavenumber'])",
-                "from pyscf.symm import geom as symm_geom",
-                "_old_tol = symm_geom.TOLERANCE",
-                "try:",
-                f"    symm_geom.TOLERANCE = {_THERMO_SYMM_TOL}",
-                "    td = thermo.thermo(",
-                "        mf,",
-                "        freq['freq_au'],",
-                f"        temperature={float(cfg.get('temperature', 298.15))},",
-                f"        pressure={float(cfg.get('pressure', 101325))},",
-                "    )",
-                "finally:",
-                "    symm_geom.TOLERANCE = _old_tol",
-                "thermo.dump_thermo(mol, td)",
-            ]
+            b += self._input_script_frequency(
+                mol,
+                solvated=use_solvent,
+                numerical=self._wants_numerical_hessian(),
+                temperature=float(cfg.get("temperature", 298.15)),
+                pressure=float(cfg.get("pressure", 101325)),
+            )
         if "TDDFT" in job_type:
             b += [
                 "",
@@ -1521,6 +1591,114 @@ class PySCFWorker(QThread):
                 "td.kernel()",
             ]
         return b
+
+    def _input_script_scan_scf(self, method_name):
+        """The script's scan_point_scf(), which does what _scan_point_scf does."""
+        b = [
+            "def scan_point_scf(mf, dm):",
+            "    run_scf(mf, dm0=dm)",
+        ]
+        if self._wants_broken_symmetry(method_name):
+            b += [
+                "    if dm is None:",
+                "        return mf",
+                "    dm_sym = np.asarray(mf.make_rdm1())",
+                "    if abs(dm_sym[0] - dm_sym[1]).max() > 1e-4:",
+                "        return mf  # already broken: follow it",
+                "    # The seed keeps the restricted solution: try the broken-symmetry",
+                "    # guess as well and keep the lower one.",
+                "    e_sym, conv_sym = mf.e_tot, mf.converged",
+                "    run_scf(mf)",
+                "    if mf.converged and mf.e_tot < e_sym - 1e-6:",
+                "        return mf",
+                "    run_scf(mf, dm0=dm_sym)",
+                "    mf.converged = mf.converged and conv_sym",
+            ]
+        return b + ["    return mf", "", ""]
+
+    @staticmethod
+    def _input_script_frequency(mol, solvated, numerical, temperature, pressure):
+        """Script lines for frequencies and thermochemistry, with the plugin's
+        treatment of linear molecules, isotopes and the symmetry number."""
+        b = ["", "# Frequencies and thermochemistry", "from pyscf.hessian import thermo"]
+        if numerical:
+            b += [
+                "from pyscf.tools import finite_diff",
+                "mf.conv_tol = min(mf.conv_tol, 1e-10)",
+                "mf.conv_tol_grad = min(getattr(mf, 'conv_tol_grad', None) or 1e-5, 1e-6)",
+                "hessian = finite_diff.Hessian(mf.nuc_grad_method()).kernel()",
+            ]
+        elif solvated:
+            b += [
+                "h_obj = mf.Hessian()",
+                "if not any(c.__module__.startswith('pyscf.solvent') for c in type(h_obj).__mro__):",
+                "    raise SystemExit('Frequencies skipped: no analytic Hessian with this solvent')",
+                "try:",
+                "    hessian = h_obj.kernel()",
+                "except Exception as exc:  # as in the plugin: never vacuum frequencies instead",
+                "    raise SystemExit(",
+                "        'Frequencies skipped: the analytic Hessian does not work with this '",
+                "        f'solvent model ({exc}); use a numerical one'",
+                "    )",
+            ]
+        else:
+            b.append("hessian = mf.Hessian().kernel()")
+        b += [
+            "",
+            "",
+            "def linear_rotor(mol):",
+            "    # A linear molecule is rarely straight to PySCF's tolerance, and then",
+            "    # loses a bending mode: put its atoms on the axis for this analysis.",
+            "    coords = mol.atom_coords()",
+            "    center = coords.mean(axis=0)",
+            "    axis = np.linalg.svd(coords - center)[2][0]",
+            "    straight = center + np.outer((coords - center) @ axis, axis)",
+            "    off = np.linalg.norm(coords - straight, axis=1).max()",
+            f"    if len(coords) < 3 or off > {_LINEAR_TOL} or off < 1e-9:",
+            "        return mol",
+            "    return mol.set_geom_(straight, unit='Bohr', symmetry=False, inplace=False)",
+            "",
+            "",
+            "rotor = linear_rotor(mol)",
+            "freq = thermo.harmonic_analysis(rotor, hessian)",
+            "print('Frequencies (cm-1):', freq['freq_wavenumber'])",
+        ]
+        symm_mol = _isotope_aware_symm_mol(mol)
+        if symm_mol is not mol:
+            labels = [str(a[0]) for a in symm_mol._atom]
+            b += [
+                "",
+                "# Isotopes of one element are different atoms for the symmetry number:",
+                "# another element's symbol stands in for the heavier one.",
+                f"SYMM_LABELS = {labels!r}",
+                "_symmetry_number = thermo.rotational_symmetry_number",
+                "",
+                "",
+                "def isotope_symmetry_number(m):",
+                "    m = m.copy()",
+                "    m._atom = [(s, a[1]) for s, a in zip(SYMM_LABELS, m._atom)]",
+                "    return _symmetry_number(m)",
+                "",
+                "",
+                "thermo.rotational_symmetry_number = isotope_symmetry_number",
+            ]
+        return b + [
+            "mf_rotor = mf.copy()",
+            "mf_rotor.mol = rotor",
+            "from pyscf.symm import geom as symm_geom",
+            "_old_tol = symm_geom.TOLERANCE",
+            "try:",
+            f"    symm_geom.TOLERANCE = {_THERMO_SYMM_TOL}",
+            "    td = thermo.thermo(",
+            "        mf_rotor,",
+            "        freq['freq_au'],",
+            f"        temperature={temperature},",
+            f"        pressure={pressure},",
+            "    )",
+            "finally:",
+            "    symm_geom.TOLERANCE = _old_tol",
+            "thermo.dump_thermo(mol, td)",
+        ]
 
     def _input_script_scan(self, job_type, scan):
         """Script lines for a rigid (RDKit-driven) or relaxed (geomeTRIC
@@ -1552,11 +1730,11 @@ class PySCFWorker(QThread):
                     " + f' {val:.6f}\\n')"
                 ),
                 "    mf = make_mf(mol)",
-                "    run_scf(mf, dm0=dm)",
+                "    scan_point_scf(mf, dm)",
                 "    converged, mol_opt = optimize(mf, constraints=f'constraints_step_{i}.txt')",
                 "    mf = make_mf(mol_opt)",
-                "    run_scf(mf, dm0=dm)",
-                "    dm = mf.make_rdm1()",
+                "    scan_point_scf(mf, dm)",
+                "    dm = mf.make_rdm1() if converged and mf.converged else dm",
                 "    mol = mol_opt",
                 "    energies.append((val, mf.e_tot, converged and mf.converged))",
             ]
@@ -1585,7 +1763,7 @@ class PySCFWorker(QThread):
                 "    atoms = [(a.GetSymbol(), tuple(conf.GetAtomPosition(a.GetIdx())))",
                 "             for a in rd.GetAtoms()]",
                 "    mf = make_mf(make_mol(atoms, symmetry=False))",
-                "    run_scf(mf, dm0=dm)",
+                "    scan_point_scf(mf, dm)",
                 "    dm = mf.make_rdm1() if mf.converged else dm",
                 "    energies.append((val, mf.e_tot, mf.converged))",
             ]
@@ -1636,6 +1814,14 @@ class PySCFWorker(QThread):
         is_ts = "Transition State" in job_type or "TS Optimization" in job_type
         kind = "Transition State Optimization" if is_ts else "Geometry Optimization"
         self._log(f"Starting {kind} using {method_name}...\n")
+        last_step = {}  # the optimizer's scanner and its last energy
+
+        def on_step(envs=None):
+            if isinstance(envs, dict):
+                last_step.update(
+                    {k: envs[k] for k in ("g_scanner", "energy") if k in envs}
+                )
+            self._check_stop()
 
         try:
             # kernel(), not optimize(): optimize() drops the convergence flag
@@ -1644,7 +1830,7 @@ class PySCFWorker(QThread):
 
             self._check_stop()
             opt_conv, mol_eq = optimize(
-                mf, callback=self._check_stop, **({"transition": True} if is_ts else {})
+                mf, callback=on_step, **({"transition": True} if is_ts else {})
             )
             header = (
                 "Generated by PySCF TS Optimization"
@@ -1663,7 +1849,7 @@ class PySCFWorker(QThread):
             try:
                 from pyscf.geomopt.berny_solver import kernel as optimize_berny
 
-                opt_conv, mol_eq = optimize_berny(mf, callback=self._check_stop)
+                opt_conv, mol_eq = optimize_berny(mf, callback=on_step)
                 header = "Generated by PySCF Optimization (Berny)"
             except ImportError:
                 self.error_signal.emit(
@@ -1672,6 +1858,7 @@ class PySCFWorker(QThread):
                 return None
 
         self._check_stop()
+        self._opt_state = self._last_scf_state(last_step)
         opt_conv = bool(opt_conv)
         results["opt_converged"] = opt_conv
         if not opt_conv:
@@ -1691,6 +1878,43 @@ class PySCFWorker(QThread):
             )
         results["optimized_xyz"] = "\n".join(xyz_lines)
         return mol_eq
+
+    @staticmethod
+    def _last_scf_state(last_step):
+        """(density matrix, energy) of the optimizer's last step, or None."""
+        base = getattr(last_step.get("g_scanner"), "base", None)
+        try:
+            energy = float(last_step["energy"])
+            return np.asarray(base.make_rdm1(), dtype=float), energy
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            logger.warning("no SCF state from the optimizer's last step: %s", exc)
+            return None
+
+    def _run_final_scf(self, mf, mol, method_name):
+        """The SCF at the optimized geometry, on the solution the optimizer
+        followed: a fresh guess can converge to another one, for which the
+        geometry is not a stationary point."""
+        state = getattr(self, "_opt_state", None)
+        if state is None:
+            self._run_scf(mf, mol, method_name)
+            return
+        dm_opt, e_opt = state
+        self._run_scf(mf, mol, method_name, dm0=dm_opt)
+        if abs(mf.e_tot - e_opt) <= _SAME_STATE_EH:
+            return
+        # A frame turned far from the optimizer's makes dm_opt a poor guess.
+        e_seeded = mf.e_tot
+        self._run_scf(mf, mol, method_name, force=True)
+        if abs(mf.e_tot - e_opt) <= _SAME_STATE_EH:
+            return
+        if abs(e_seeded - e_opt) < abs(mf.e_tot - e_opt):
+            self._run_scf(mf, mol, method_name, dm0=dm_opt, force=True)
+        self._log(
+            f"WARNING: the SCF at the optimized geometry ({mf.e_tot:.6f} Eh) did not "
+            f"return to the solution that was optimized ({e_opt:.6f} Eh). The energy, "
+            "orbitals and frequencies belong to another electronic state than the "
+            "geometry.\n"
+        )
 
     def _align_to_start(self, mol_eq, mol_start):
         """mol_eq rigidly moved onto the starting geometry. Optimizers may
@@ -1875,17 +2099,26 @@ class PySCFWorker(QThread):
             from pyscf.hessian import thermo
 
             self._log("Performing Harmonic Analysis...\n")
-            freq_res = thermo.harmonic_analysis(mol, hessian)
+            rotor, off_axis = linear_rotor(mol)
+            rotor_mf = mf
+            if rotor is not mol:
+                self._log(
+                    f"Linear molecule (atoms within {off_axis:.1e} Bohr of its axis): "
+                    "analysed as a linear rotor with 3N-5 vibrations.\n"
+                )
+                rotor_mf = copy.copy(mf)
+                rotor_mf.mol = rotor
+            freq_res = thermo.harmonic_analysis(rotor, hessian)
 
             self._log("Calculating Thermodynamic Properties...\n")
             temperature = float(self.config.get("temperature", 298.15))
             t_data = thermo.thermo(
-                mf,
+                rotor_mf,
                 freq_res["freq_au"],
                 temperature=temperature,
                 pressure=float(self.config.get("pressure", 101325)),
             )
-            t_data = self._fix_symmetry_number(t_data, mol, temperature)
+            t_data = self._fix_symmetry_number(t_data, rotor, temperature)
 
             # Imaginary frequencies come back complex: store them as negative
             freqs = []
@@ -1902,7 +2135,7 @@ class PySCFWorker(QThread):
                 try:
                     intensities = ir_intensities(dip_deriv, freq_res["norm_mode"])
                 except (ValueError, TypeError) as e_ir:
-                    logger.info("IR intensities skipped: %s", e_ir)
+                    self._log(f"NOTE: IR intensities could not be computed ({e_ir}).\n")
             results["freq_data"] = {
                 "freqs": freqs,
                 "modes": freq_res["norm_mode"].tolist(),
@@ -2022,8 +2255,10 @@ class PySCFWorker(QThread):
             oscs = _as_list(td_obj.oscillator_strength())
             if isinstance(oscs, float):
                 oscs = [oscs]
-        except Exception:  # noqa: BLE001 -- oscillator strengths are optional
-            oscs = [0.0] * len(energies_exc)
+        except Exception as exc:  # noqa: BLE001 -- oscillator strengths are optional
+            # None, not 0.0: that would read as a dark state
+            self._log(f"WARNING: oscillator strengths could not be computed ({exc}).\n")
+            oscs = [None] * len(energies_exc)
 
         # td.e holds the excitation energies directly; fall back to
         # differencing total energies only without it.
@@ -2076,9 +2311,10 @@ class PySCFWorker(QThread):
                     n_negative += 1
                 else:
                     n_near_zero += 1
-            osc = oscs[i] if i < len(oscs) else 0.0
+            osc = oscs[i] if i < len(oscs) else None
+            osc_txt = f"{'n/a':<10}" if osc is None else f"{osc:<10.4f}"
             mark = "" if conv[i] else "  (not converged)"
-            self._log(f"{i + 1:<6} {ev_txt} {nm_txt} {osc:<10.4f}{mark}\n")
+            self._log(f"{i + 1:<6} {ev_txt} {nm_txt} {osc_txt}{mark}\n")
             rows.append(
                 {
                     "state": i + 1,
@@ -2354,7 +2590,12 @@ class PySCFWorker(QThread):
                 # only a seed for the next point: any failure means "no seed"
                 try:
                     dm_prev = mf_step.make_rdm1()
-                except Exception:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "rigid scan step %d: no seed density for the next point: %s",
+                        i + 1,
+                        exc,
+                    )
                     dm_prev = None
                 self._log(f"E = {e_tot:.6f} Ha\n")
             else:

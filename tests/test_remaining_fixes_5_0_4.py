@@ -299,7 +299,7 @@ def test_input_script_covers_optimization_and_frequencies(worker, tmp_path):
         isotope_masses={"1": 2.014},
         solvent="Water",
     )
-    assert "optimize(mf, transition=True)" in text
+    assert "optimize(mf, callback=last_step.update, transition=True)" in text
     assert "finite_diff.Hessian(mf.nuc_grad_method())" in text
     assert "temperature=310.0" in text and "pressure=200000.0" in text
     assert "thermo.dump_thermo(mol, td)" in text
