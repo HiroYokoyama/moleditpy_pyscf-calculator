@@ -648,6 +648,7 @@ class TestResetGeometry(unittest.TestCase):
     def test_uses_context_when_present(self):
         ctx = MagicMock()
         fv = _make_fv(context=ctx)
+        ctx.current_molecule = fv.mol
         fv.is_playing = True  # avoid recursive update_vectors call
         fv.reset_geometry()
         ctx.draw_molecule_3d.assert_called_once_with(fv.mol)
@@ -781,6 +782,7 @@ class TestAnimateFrame(unittest.TestCase):
         ctx = MagicMock()
         modes = [np.ones((2, 3))]
         fv = _make_fv(freqs=[500.0], modes=modes, context=ctx)
+        ctx.current_molecule = fv.mol
         fv.is_playing = True
         fv.list_freq.currentItem.return_value = MagicMock()
         fv._cached_anim_idx = 0

@@ -32,6 +32,7 @@ def _mol(order=(0, 1, 2)):
 
 
 def _vis(plugin, context, mol, **kw):
+    context.current_molecule = mol
     return plugin("freq_vis").FreqVisualizer(
         context.get_main_window(),
         mol,
@@ -172,12 +173,58 @@ def test_dock_close_redraws_restored_coordinates(plugin, context, app):
 
 def test_dock_close_does_not_draw_a_stale_molecule(plugin, context, app):
     mol = _mol()
-    context.current_molecule = _mol()  # the editor now holds another molecule
     _, dock = _docked(plugin, context, app, mol)
+    context.current_molecule = _mol()  # the editor now holds another molecule
     context.draw_molecule_3d.reset_mock()
     dock.close()
     app.processEvents()
     context.draw_molecule_3d.assert_not_called()
+
+
+@pytest.mark.parametrize("new", ["none", "drawn", "moved_copy"])
+def test_replaced_molecule_ends_the_animation(plugin, context, app, new):
+    from rdkit import Chem
+
+    mol = _mol()
+    vis, dock = _docked(plugin, context, app, mol)
+    other = None
+    if new == "drawn":
+        other = Chem.MolFromXYZBlock("2\nH2\nH 0 0 0\nH 0 0 .74\n")
+    elif new == "moved_copy":
+        other = _mol((0, 2, 1))
+    context.current_molecule = other
+    context.draw_molecule_3d.reset_mock()
+    before = other and other.GetConformer().GetPositions().copy()
+    vis.animate_frame()
+    assert not vis.timer.isActive() and not vis.is_playing
+    assert not vis.lbl_detached.isHidden()
+    vis.toggle_play()
+    vis.select_none()
+    vis.list_freq.setCurrentItem(vis.list_freq.topLevelItem(1))
+    vis.update_vectors()
+    vis.save_as_gif()
+    dock.close()
+    app.processEvents()
+    context.draw_molecule_3d.assert_not_called()
+    if other is not None:
+        np.testing.assert_array_equal(other.GetConformer().GetPositions(), before)
+
+
+def test_harmless_edits_keep_the_animation(plugin, context, app):
+    from rdkit import Chem
+
+    mol = _mol()
+    vis, dock = _docked(plugin, context, app, mol)
+    mol.GetAtomWithIdx(0).SetProp("label", "x")  # restyled in place
+    vis.animate_frame()
+    copy = Chem.Mol(_mol())  # undo + redo: an equal copy
+    context.current_molecule = copy
+    context.draw_molecule_3d.reset_mock()
+    vis.animate_frame()
+    assert vis.is_playing and vis.lbl_detached.isHidden()
+    context.draw_molecule_3d.assert_called_once_with(copy)
+    dock.close()
+    np.testing.assert_allclose(copy.GetConformer().GetPositions(), vis.base_coords)
 
 
 def test_hidden_main_window_is_not_redrawn(plugin, context, app):

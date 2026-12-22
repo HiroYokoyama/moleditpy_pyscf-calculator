@@ -69,7 +69,7 @@ def test_modes_are_normalised_to_unit_peak_displacement(plugin):
 def test_modes_animate_on_the_calculated_geometry(plugin, context, app):
     """The modes belong to the job geometry: the editor's (possibly edited)
     structure is replaced while viewing and restored afterwards."""
-    mol = _h2o_mol()
+    mol = context.current_molecule = _h2o_mol()
     editor = mol.GetConformer().GetPositions().copy()
     job = editor.copy()
     job[1, 1] += 0.2  # a different structure (e.g. before optimisation)

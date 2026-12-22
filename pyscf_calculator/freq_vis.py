@@ -230,6 +230,14 @@ class FreqVisualizer(QWidget):
                 note.setWordWrap(True)
                 layout.addWidget(note)
 
+        self.lbl_detached = QLabel(
+            "The molecule in the editor was replaced: the animation was stopped. "
+            "Load the result again to view its vibrations."
+        )
+        self.lbl_detached.setWordWrap(True)
+        self.lbl_detached.setVisible(False)
+        layout.addWidget(self.lbl_detached)
+
         # List
         layout.addWidget(QLabel("Vibrational Modes:"))
         self.list_freq = QTreeWidget()
@@ -325,6 +333,7 @@ class FreqVisualizer(QWidget):
         self.btn_gif.setEnabled(HAS_PIL)
         c_layout.addWidget(self.btn_gif)
 
+        self.ctrl_group = ctrl_group
         if not self.can_animate:
             ctrl_group.setEnabled(False)
             ctrl_group.setToolTip(self.mismatch_note)
@@ -438,7 +447,41 @@ class FreqVisualizer(QWidget):
         dlg = SpectrumDialog(scaled_freqs, safe_ints, parent=self)
         dlg.exec()
 
+    def _document_changed(self):
+        """True once the document holds another molecule than this viewer's:
+        from then on it must not draw or move anything in the editor. Moving
+        atoms or restyling keeps the molecule object; undo and redo put a
+        copy there, which is taken over while its atoms are the same."""
+        if getattr(self, "_detached", False):
+            return True
+        if self.context is None or self.context.current_molecule is self.mol:
+            return False
+        if self._adopt_copy(self.context.current_molecule):
+            return False
+        self._detached = True
+        self.cleanup()  # stops the timer and a GIF export
+        self.can_animate = False
+        self.ctrl_group.setEnabled(False)
+        self.lbl_detached.setVisible(True)
+        return True
+
+    def _adopt_copy(self, mol):
+        """Go on with mol when it equals the viewer's own molecule."""
+        try:
+            same = [a.GetAtomicNum() for a in mol.GetAtoms()] == [
+                a.GetAtomicNum() for a in self.mol.GetAtoms()
+            ] and np.allclose(
+                mol.GetConformer().GetPositions(), self.base_coords, atol=1e-3
+            )
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            return False  # no molecule, or one without coordinates
+        if same:
+            self.mol = mol
+        return bool(same)
+
     def reset_geometry(self, coords=None):
+        if self._document_changed():
+            return
         conf = self.mol.GetConformer()
         conf.SetPositions(self.rest_coords if coords is None else coords)
 
@@ -454,6 +497,8 @@ class FreqVisualizer(QWidget):
             self.update_vectors()
 
     def update_vectors(self):
+        if self._document_changed():
+            return
         # CLEANUP: Remove vectors and OTHER actors (Orbital/Mapped)
         if (
             hasattr(self.mw, "view_3d_manager")
@@ -527,7 +572,7 @@ class FreqVisualizer(QWidget):
             logger.warning("cleanup skipped: %s", _e)
 
     def animate_frame(self):
-        if not self.is_playing or not self.can_animate:
+        if not self.is_playing or not self.can_animate or self._document_changed():
             return
         if getattr(self, "_animating", False):
             return  # skip if previous draw still processing events
@@ -566,7 +611,7 @@ class FreqVisualizer(QWidget):
             self._animating = False
 
     def save_as_gif(self):
-        if not self.mol or not self.can_animate:
+        if not self.mol or not self.can_animate or self._document_changed():
             return
         if getattr(self, "_gif_saving", False) is True:
             return
@@ -639,6 +684,8 @@ class FreqVisualizer(QWidget):
         self._gif_stopped = False
         try:
             self.reset_geometry()
+            if self._gif_stopped:
+                return
             # 20 frames cycle
             for i in range(20):
                 cycle_pos = i / 20.0
@@ -659,7 +706,7 @@ class FreqVisualizer(QWidget):
                 ):
                     self.mw.view_3d_manager.draw_molecule_3d(self.mol)
                     QApplication.processEvents()
-                if self._gif_stopped:
+                if self._gif_stopped or self._document_changed():
                     return  # closed meanwhile; cleanup() restored the structure
                 time.sleep(0.05)  # Allow render to catch up
 
