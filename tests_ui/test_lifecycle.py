@@ -1,6 +1,7 @@
 """Closing, Esc, Stop and opening a project while a calculation runs, with real
 Qt widgets and threads (stand-in version: tests/test_regression_lifecycle.py)."""
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -113,7 +114,7 @@ def test_project_opened_during_a_run_keeps_and_gets_its_settings(
     host, running, app, tmp_path
 ):
     dlg = host.dialog()
-    stored = {"method": "UHF", "basis": "6-31g", "calc_history": ["/x/job_9"]}
+    stored = {"method": "UHF", "basis": "6-31g", "calc_history": [str(tmp_path / "job_9")]}
     host.open_project(dict(stored), tmp_path / "b.pmeprj")
     app.processEvents()
     assert running.worker._stop_requested
@@ -126,8 +127,6 @@ def test_project_opened_during_a_run_keeps_and_gets_its_settings(
 
 
 def test_closed_dialog_opens_no_result_for_a_new_project(host, app, tmp_path):
-    import time
-
     old = host.dialog()
     old.close()
     (tmp_path / "scan").mkdir()
@@ -141,6 +140,42 @@ def test_closed_dialog_opens_no_result_for_a_new_project(host, app, tmp_path):
         time.sleep(0.01)
     assert not loaded
     assert host.save() == stored
+
+
+@pytest.mark.parametrize("busy", ["load_worker", "prop_worker"])
+def test_project_result_waits_for_the_previous_projects_worker(
+    host, app, tmp_path, monkeypatch, plugin, busy
+):
+    vis = host.dialog().vis_tab
+    boxes, loaded = [], []
+    monkeypatch.setattr(
+        plugin("vis_tab").QMessageBox, "warning", lambda *a: boxes.append(a[1:])
+    )
+    load = vis.load_result_folder
+
+    def spy(path, **kwargs):
+        loaded.append((path, getattr(vis, busy)))
+        load(path, **kwargs)
+
+    monkeypatch.setattr(vis, "load_result_folder", spy)
+    folders = [tmp_path / "b", tmp_path / "c"]
+    for folder in folders:
+        folder.mkdir()  # holds no result: loading it only shows a warning
+    setattr(vis, busy, SimpleNamespace(isRunning=lambda: False))
+    for folder in folders:
+        host.open_project({"calc_history": [str(folder)]}, tmp_path / "p.pmeprj")
+        end = time.monotonic() + 0.5
+        while time.monotonic() < end:
+            app.processEvents()
+            time.sleep(0.01)
+    assert not loaded and not boxes
+    setattr(vis, busy, None)
+    pump_until(app, lambda: loaded)
+    end = time.monotonic() + 0.3
+    while time.monotonic() < end:
+        app.processEvents()
+        time.sleep(0.01)
+    assert loaded == [(str(folders[1]), None)]  # only the last project's
 
 
 def test_settings_survive_closing_and_reopening(host):
@@ -170,8 +205,6 @@ def test_finished_signal_queued_before_stop_is_ignored(
 
 
 def _load(dialog, app, tmp_path, status=None, new_job=False):
-    import time
-
     tab = dialog.vis_tab
     folder = tmp_path / "job_4"
     folder.mkdir()

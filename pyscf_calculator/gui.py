@@ -558,16 +558,17 @@ class PySCFDialog(QDialog):
             if os.path.exists(last_path) and os.path.isdir(last_path):
                 self.log(f"Auto-loading latest result: {last_path}")
                 if getattr(self, "vis_tab", None) is not None:
-                    QTimer.singleShot(
-                        200,
-                        lambda: (
-                            None
-                            if self.closing
-                            else self.vis_tab.load_result_folder(
-                                last_path, update_structure=False
-                            )
-                        ),
-                    )
+                    QTimer.singleShot(200, lambda: self._auto_load(last_path))
+
+    def _auto_load(self, path):
+        """Load the opened project's latest result, once the result load or
+        cube generation of the previous project has exited."""
+        if self.closing or self.calc_history[-1:] != [path]:
+            return  # closed, or another project was opened meanwhile
+        if self.vis_tab.load_worker is not None or self.vis_tab.prop_worker is not None:
+            QTimer.singleShot(200, lambda: self._auto_load(path))
+            return
+        self.vis_tab.load_result_folder(path, update_structure=False)
 
     def update_internal_state(self):
         # Syncs UI to self.settings for saving project

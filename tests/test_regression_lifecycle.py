@@ -192,7 +192,7 @@ def host(plugin, monkeypatch, tmp_path):
 def test_save_after_opening_a_project_during_a_run_keeps_its_settings(host, tmp_path):
     dlg = host.dialog()
     worker = dlg.calc_tab.worker = _Worker()
-    stored = {"method": "UHF", "basis": "6-31g", "calc_history": ["/x/job_9"]}
+    stored = {"method": "UHF", "basis": "6-31g", "calc_history": [str(tmp_path / "job_9")]}
 
     host.open_project(dict(stored), tmp_path / "b.pmeprj")
 
@@ -206,7 +206,7 @@ def test_save_after_opening_a_project_during_a_run_keeps_its_settings(host, tmp_
     worker.running = False
     dlg.calc_tab._on_worker_stopped(worker)
     assert dlg.calc_tab.method_combo.currentText() == "UHF"
-    assert dlg.calc_history == ["/x/job_9"]
+    assert dlg.calc_history == stored["calc_history"]
     saved = host.save()
     assert {k: saved[k] for k in stored} == stored
 
