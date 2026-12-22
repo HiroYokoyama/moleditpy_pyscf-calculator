@@ -100,6 +100,7 @@ class ScanResultDialog(QDialog):
         self.scan_type = scan_type
         self.scan_result_dir = scan_result_dir
         self.frame_idx = 0
+        self._is_closing = False
         self.is_playing = False
         self.base_mol = None
         self.update_structure = update_structure
@@ -686,6 +687,7 @@ class ScanResultDialog(QDialog):
 
     def closeEvent(self, event):
         """Stop animation before closing dialog."""
+        self._is_closing = True
         if self.is_playing:
             self.timer.stop()
             self.is_playing = False
@@ -779,12 +781,19 @@ class ScanResultDialog(QDialog):
             ):
                 raise RuntimeError("3D plotter not available")
 
+            canceled = False
             for i in range(len(self.trajectory)):
                 if progress.wasCanceled():
+                    canceled = True
                     break
 
                 self.set_frame(i)
                 QApplication.processEvents()  # Process events to ensure viewer updates
+                if getattr(self, "_is_closing", False) is True:
+                    return
+                if progress.wasCanceled():
+                    canceled = True
+                    break
 
                 # Force update/render as in xyz_giffer
                 mw.view_3d_manager.plotter.update()
@@ -802,7 +811,9 @@ class ScanResultDialog(QDialog):
                 progress.setValue(i + 1)
 
             # Save GIF with advanced settings
-            if images:
+            if canceled:
+                logger.info("Scan GIF export canceled: %s", file_path)
+            elif images:
                 gif_frames = []
                 duration_ms = int(1000 / target_fps)
 
@@ -853,5 +864,5 @@ class ScanResultDialog(QDialog):
         finally:
             self.setCursor(Qt.CursorShape.ArrowCursor)
             progress.close()
-            if was_playing:
+            if was_playing and getattr(self, "_is_closing", False) is not True:
                 self.toggle_play()

@@ -1099,6 +1099,52 @@ class TestSaveGif(unittest.TestCase):
         # the loop, regardless of cancellation.
         mock_set_frame.assert_called_once_with(dlg.frame_idx)
 
+    def _export(self, dlg, cancel_after=None, on_events=None):
+        dlg.context = MagicMock()
+        app, progress = MagicMock(), MagicMock()
+        box = types.SimpleNamespace(
+            information=MagicMock(), warning=MagicMock(), critical=MagicMock()
+        )
+        app.processEvents.side_effect = on_events
+        progress.wasCanceled.side_effect = (
+            lambda: cancel_after is not None
+            and app.processEvents.call_count >= cancel_after
+        )
+        with (
+            patch.object(sr_mod, "HAS_PIL", True),
+            patch.object(sr_mod, "Image", MagicMock()) as image,
+            patch.object(sr_mod, "QApplication", app),
+            patch.object(sr_mod, "QDialog") as dialog,
+            patch.object(sr_mod, "QFileDialog") as files,
+            patch.object(sr_mod, "QProgressDialog", return_value=progress),
+            patch.object(sr_mod, "QMessageBox", box),
+            patch.object(dlg, "set_frame"),
+            patch.object(dlg, "toggle_play") as toggle,
+        ):
+            dialog.return_value.exec.return_value = 1
+            dialog.DialogCode.Accepted = 1
+            files.getSaveFileName.return_value = ("/out.gif", "")
+            dlg.save_gif()
+        return image, box, toggle
+
+    def test_a_canceled_export_is_not_reported_as_saved(self):
+        dlg = self._make_dlg(trajectory=["a", "b", "c"])
+        image, box, _toggle = self._export(dlg, cancel_after=2)
+        self.assertEqual(image.fromarray.call_count, 1)
+        box.information.assert_not_called()
+        box.warning.assert_not_called()
+        box.critical.assert_not_called()
+
+    def test_closing_during_the_export_does_not_resume_playing(self):
+        dlg = self._make_dlg(trajectory=["a", "b", "c"])
+        dlg.is_playing = True
+        dlg.timer = MagicMock()
+        _image, box, toggle = self._export(
+            dlg, on_events=lambda: dlg.closeEvent(MagicMock())
+        )
+        box.information.assert_not_called()
+        self.assertEqual(toggle.call_count, 1)  # the pause before the export
+
 
 if __name__ == "__main__":
     unittest.main()

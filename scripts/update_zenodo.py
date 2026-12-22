@@ -88,12 +88,37 @@ def plan_file_uploads(
     return to_upload, stale
 
 
+def other_version_archives(
+    existing_entries: Union[Iterable[dict[str, Any]], dict[str, dict[str, Any]]],
+    paths: list[str],
+) -> list[str]:
+    """Draft entries named like an uploaded file but with another version number."""
+    if isinstance(existing_entries, dict):
+        existing_entries = existing_entries.values()
+    names = {os.path.basename(path) for path in paths}
+    version = r"\d+(?:\.\d+)+"
+    stems = {re.sub(version, "*", name) for name in names if re.search(version, name)}
+    return [
+        e["key"]
+        for e in existing_entries
+        if e.get("key")
+        and e["key"] not in names
+        and re.sub(version, "*", e["key"]) in stems
+    ]
+
+
+REQUEST_TIMEOUT = 60
+#: The timeout covers sending the whole body: 45 MB did not fit in 60 s.
+UPLOAD_TIMEOUT = 900
+
+
 def make_request(
     url: str,
     data: Any = None,
     headers: Optional[dict[str, str]] = None,
     method: str = "GET",
     json_response: bool = True,
+    timeout: float = REQUEST_TIMEOUT,
 ) -> Any:
     """Utility function to make HTTP requests using urllib."""
     headers = dict(headers or {})
@@ -115,7 +140,7 @@ def make_request(
     req = urllib.request.Request(url, data=req_data, headers=headers, method=method)
 
     try:
-        with urllib.request.urlopen(req, timeout=60) as response:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
             resp_content = response.read()
             if json_response:
                 return json.loads(resp_content.decode("utf-8"))
@@ -383,7 +408,10 @@ def main() -> None:
         # draft already holds must not be registered again ("already
         # exists"); a stale or half-uploaded one is replaced.
         existing = make_request(draft_files_url, headers=headers, method="GET")
-        to_upload, stale = plan_file_uploads(existing.get("entries", []), args.files)
+        entries = existing.get("entries", [])
+        to_upload, stale = plan_file_uploads(entries, args.files)
+        # An abandoned draft may still hold the archive of the version it was for.
+        stale += other_version_archives(entries, args.files)
         for key in stale:
             print(f"Removing stale draft file: {key}")
             make_request(
@@ -420,7 +448,11 @@ def main() -> None:
             upload_headers = headers.copy()
             upload_headers["Content-Type"] = "application/octet-stream"
             make_request(
-                content_url, data=file_bytes, headers=upload_headers, method="PUT"
+                content_url,
+                data=file_bytes,
+                headers=upload_headers,
+                method="PUT",
+                timeout=UPLOAD_TIMEOUT,
             )
 
             # Commit the upload
