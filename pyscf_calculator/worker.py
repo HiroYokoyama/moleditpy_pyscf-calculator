@@ -440,8 +440,9 @@ class CaptureStdOut:
         self.log_file = None
 
     def __enter__(self):
-        sys.stdout.flush()
-        sys.stderr.flush()
+        for stream in (sys.stdout, sys.stderr):
+            if stream is not None:  # e.g. pythonw
+                stream.flush()
         _flush_c_stdio()  # earlier C output belongs to the old target
         # Open log file
         self.log_file = open(self.filename, "a", buffering=1, encoding="utf-8")
@@ -582,6 +583,34 @@ def redirected_output(worker, log_file):
 
 
 @contextlib.contextmanager
+def _root_logging_kept(stream):
+    """Undo what geomeTRIC's run_optimizer does to the host's logging.
+
+    It calls logging.config.fileConfig, which drops every handler of the root
+    logger, sets its level and installs one that writes to the job's stream:
+    after the job all logging in the process went to that closed stream."""
+    root = logging.getLogger()
+    handlers, level = root.handlers[:], root.level
+
+    def from_job(handler):
+        return (
+            getattr(handler, "stream", None) is stream
+            or type(handler).__module__.split(".")[0] == "geometric"
+        )
+
+    try:
+        yield
+    finally:
+        added = [h for h in root.handlers if h not in handlers]
+        if any(from_job(h) for h in added):
+            for h in root.handlers[:]:
+                root.removeHandler(h)
+            for h in handlers + [h for h in added if not from_job(h)]:
+                root.addHandler(h)
+            root.setLevel(level)
+
+
+@contextlib.contextmanager
 def _redirected_output(worker, log_file):
     capturer = CaptureStdOut(log_file)
     f_log = capturer.__enter__()
@@ -590,7 +619,8 @@ def _redirected_output(worker, log_file):
     worker._stream = stream  # the GUI may close() it when requesting cancellation
     sys.stdout = sys.stderr = stream
     try:
-        yield stream
+        with _root_logging_kept(stream):
+            yield stream
     finally:
         # Close before restoring: a late print() must not emit on a worker
         # that is being torn down.
@@ -607,8 +637,9 @@ def _log_to_file(worker, text):
     summaries (method switch, SCF properties, TDDFT table, imaginary-mode
     check, scan progress, ...) were missing from the log file."""
     stream = getattr(worker, "_stream", None)
-    if stream is not None and not stream._destroyed:
-        stream.write(text)  # emits the signal and writes the file
+    if stream is not None:
+        # Emits the signal and writes the file; after Stop the file only.
+        stream.write(text)
     else:
         worker.log_signal.emit(text)
 
