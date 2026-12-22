@@ -49,6 +49,8 @@ def test_run_with_animating_mode_submits_the_editor_geometry(dialog, plugin, con
     monkeypatch.setattr(calc_tab_mod, "PySCFWorker", FakeWorker)
     mw = context.get_main_window()
     mol = context.current_molecule
+    atoms = [a.GetSymbol() for a in mol.GetAtoms()]
+    editor = mol.GetConformer().GetPositions()
     editor_xyz = calc_tab_mod.rdkit_to_xyz(mol)
     vis_tab = dialog.vis_tab
     vis = plugin("freq_vis").FreqVisualizer(mw, mol, [100], np.ones((1, 2, 3)) * .1, context=context)
@@ -70,6 +72,11 @@ def test_run_with_animating_mode_submits_the_editor_geometry(dialog, plugin, con
     try:
         tab.run_calculation()
         assert submitted == [editor_xyz]
+        rows = [line.split() for line in submitted[0].splitlines()[2:]]
+        assert [r[0] for r in rows] == atoms
+        np.testing.assert_allclose(
+            np.array([r[1:] for r in rows], dtype=float), editor, atol=1e-6
+        )
         assert vis_tab.freq_vis is None
         assert not vis.timer.isActive()
     finally:

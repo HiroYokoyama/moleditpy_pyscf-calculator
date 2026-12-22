@@ -384,6 +384,15 @@ class TestImaginaryModeCheck(unittest.TestCase):
         self.assertIn("consistent with a minimum", logs)
         self.assertIn("numerical noise", logs)
 
+    def test_noise_ends_at_20_wavenumbers(self):
+        n, logs = self._check([-19.0, 1600.0], "Frequency")
+        self.assertEqual(n, 0)
+        self.assertIn("consistent with a minimum", logs)
+        n, logs = self._check([-21.0, 1600.0], "Frequency")
+        self.assertEqual(n, 1)
+        self.assertIn("WARNING", logs)
+        self.assertNotIn("numerical noise", logs)
+
     def test_count_is_stored_with_the_frequencies(self):
         _w, results, _ = _run(
             _base_config(), FakeMF(), _make_thermo_mock([complex(0, 300.0), 100.0])

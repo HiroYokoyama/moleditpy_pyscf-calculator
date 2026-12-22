@@ -89,6 +89,12 @@ def test_modes_animate_on_the_calculated_geometry(plugin, context, app):
     d_rest = np.linalg.norm(fv.rest_coords[1] - fv.rest_coords[0])
     assert abs(d_job - d_rest) < 1e-9
     assert np.abs(fv.rest_coords.mean(axis=0) - editor.mean(axis=0)).max() < 1e-9
+    # the modes turned with it: same components along the job's own atoms
+    raw = plugin("freq_vis").normalize_modes(_modes(3, 3))
+    job_c, rest_c = job - job.mean(axis=0), fv.rest_coords - fv.rest_coords.mean(axis=0)
+    np.testing.assert_allclose(
+        fv.modes @ rest_c.T, raw @ job_c.T, atol=1e-9
+    )
     fv.list_freq.setCurrentItem(fv.list_freq.topLevelItem(0))
     np.testing.assert_allclose(mol.GetConformer().GetPositions(), fv.rest_coords)
     fv.select_none()

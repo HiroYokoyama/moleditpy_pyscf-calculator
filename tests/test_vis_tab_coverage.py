@@ -315,15 +315,7 @@ class _FakeLayout:
 
 class _FakeStaticDialogs:
     """Stand-in for QMessageBox/QFileDialog/QColorDialog static-method-style
-    classes. Deliberately NOT a bare MagicMock() instance: some other test
-    file (test_scan_results.py) does `sr_mod.QMessageBox.information =
-    MagicMock()` where its QMessageBox is literally the `unittest.mock.
-    MagicMock` *class* -- that sets a process-wide class attribute on the
-    real stdlib MagicMock class, so a fresh MagicMock() instance's
-    `.information` (found via class-attribute fallback before `__getattr__`
-    ever fires) silently returns that same globally-shared, cross-test-
-    polluted mock. Explicit instance attributes here sidestep that
-    entirely."""
+    classes."""
 
     def __init__(self, **kwargs):
         for name in (
@@ -1250,7 +1242,13 @@ class TestShowThermoData(unittest.TestCase):
         vt = _make_vis_tab(
             thermo_data={"Cv_tot": [[1.0, "cal/mol-K"], [2.0, "cal/mol-K"]]}
         )
-        vt.show_thermo_data()  # should not raise; exercises recursive flatten_value
+        table = _FakeTableWidget()
+        with patch.object(_vis_tab_mod, "QTableWidget", return_value=table):
+            vt.show_thermo_data()
+        self.assertEqual(
+            [table.item(0, col).text() for col in range(3)],
+            ["Heat capacity Cv (Cv_tot)", "1.0, 2.0", "cal/mol-K"],
+        )
 
 
 class TestExportThermoCsv(unittest.TestCase):
@@ -1621,15 +1619,19 @@ class TestFinalizeLoad(unittest.TestCase):
 
     def test_tddft_data_opens_table(self):
         vt = _make_vis_tab()
+        rows = [{"state": 1, "excitation_energy_ev": 5.0}]
         fake_mod = types.ModuleType("pyscf_calculator.tddft_table")
         fake_mod.TddftTable = MagicMock(return_value=MagicMock())
         with (
             patch.dict(sys.modules, {"pyscf_calculator.tddft_table": fake_mod}),
             patch.object(_vis_tab_mod, "__package__", "pyscf_calculator"),
         ):
-            vt.finalize_load({"tddft_data": {"states": []}})
-        # Either succeeds (dlg shown) or fails gracefully (logged) -- both fine;
-        # just confirm no unhandled exception escaped.
+            vt.finalize_load({"tddft_data": rows})
+        fake_mod.TddftTable.assert_called_once_with(
+            vt.context.get_main_window.return_value, rows
+        )
+        self.assertIs(vt.tddft_dlg, fake_mod.TddftTable.return_value)
+        vt.tddft_dlg.show.assert_called_once()
 
     def test_scan_results_opens_dialog_with_trajectory(self):
         _install_scan_readers()

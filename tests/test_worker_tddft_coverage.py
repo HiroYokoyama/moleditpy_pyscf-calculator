@@ -270,10 +270,12 @@ class TestTddftResults(unittest.TestCase):
         _w, results, out_dir, _ = _run(_base_config(), FakeMF(e_tot=-1.0), td)
         rows = results["tddft_data"]
         self.assertIsNone(rows[0]["wavelength_nm"])
-        self.assertGreater(rows[1]["wavelength_nm"], 0)
+        # 0.1 Eh = 2.72114 eV; hc = 1239.84198 eV nm
+        self.assertAlmostEqual(rows[1]["wavelength_nm"], 455.6335, places=3)
         with open(os.path.join(out_dir, "tddft_results.txt"), encoding="utf-8") as fh:
             text = fh.read()
         self.assertIn("n/a", text)
+        self.assertIn("455.63", text)
 
     def test_text_and_json_files_written(self):
         td = _make_td_obj([-0.9], oscs=[0.1])

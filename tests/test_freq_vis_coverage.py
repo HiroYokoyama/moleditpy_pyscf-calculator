@@ -400,6 +400,63 @@ class TestInitUiRealPath(unittest.TestCase):
 
 
 # ===========================================================================
+# job frame -> editor frame
+# ===========================================================================
+
+
+class TestJobFrame(unittest.TestCase):
+    SYMBOLS = ("O", "H", "H", "F")
+    EDITOR = np.array(
+        [[0.0, 0.0, 0.1], [0.9, 0.0, 0.4], [-0.2, 1.1, -0.3], [0.1, -0.4, 1.6]]
+    )
+
+    @staticmethod
+    def _rotation():
+        """A proper rotation about no special axis."""
+        c, s = np.cos(0.8), np.sin(0.8)
+        about_z = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+        c, s = np.cos(-1.9), np.sin(-1.9)
+        about_x = np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]])
+        return about_z @ about_x
+
+    def test_modes_are_rotated_with_the_job_geometry(self):
+        """Without it the arrows and the animation point the wrong way whenever
+        the job ran in another orientation than the editor's."""
+        rot = self._rotation()
+        job = self.EDITOR @ rot + [3.0, -1.0, 2.0]
+        editor_modes = np.zeros((2, 4, 3))
+        editor_modes[0, 1] = [0.0, 0.0, 0.5]
+        editor_modes[1] = [[0.1, 0.2, 0.3], [0.4, 0.0, 0.0], [0, 0.6, 0], [0, 0, -0.2]]
+        mol = _make_mol(4)
+        mol.GetNumAtoms.return_value = 4
+        mol.GetConformer.return_value.GetPositions.return_value = self.EDITOR.copy()
+        mol.GetAtoms.return_value = [
+            MagicMock(GetSymbol=MagicMock(return_value=s)) for s in self.SYMBOLS
+        ]
+        mol.GetAtomWithIdx.side_effect = mol.GetAtoms.return_value.__getitem__
+
+        fv = FreqVisualizer(
+            types.SimpleNamespace(),
+            mol,
+            [500.0, 1000.0],
+            editor_modes @ rot,
+            job_coords=job.tolist(),
+            job_symbols=list(self.SYMBOLS),
+        )
+
+        self.assertTrue(fv.can_animate)
+        np.testing.assert_allclose(fv.rest_coords, self.EDITOR, atol=1e-12)
+        largest = np.array([0.5, 0.6])[:, None, None]
+        np.testing.assert_allclose(fv.modes, editor_modes / largest, atol=1e-12)
+
+    def test_the_frame_change_never_mirrors_the_molecule(self):
+        mirror = self.EDITOR * [1.0, 1.0, -1.0]
+        rot, _c0, _r0 = _mod._kabsch_rotation(mirror, self.EDITOR)
+        np.testing.assert_allclose(rot @ rot.T, np.eye(3), atol=1e-12)
+        self.assertAlmostEqual(np.linalg.det(rot), 1.0)
+
+
+# ===========================================================================
 # update_list_and_spectrum
 # ===========================================================================
 

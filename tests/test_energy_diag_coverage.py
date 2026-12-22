@@ -32,6 +32,7 @@ Stub strategy follows test_energy_diag.py / test_energy_diag_branches.py
 
 import importlib.util
 import os
+import re
 import sys
 import types
 import unittest
@@ -689,6 +690,27 @@ class TestPaintEvent(unittest.TestCase):
         # clobbered sys.modules["PySide6.QtCore"] since our module-level import;
         # paintEvent() does `from PySide6.QtCore import QRect` at call time.
         d.paintEvent(MagicMock())
+
+    def test_level_energies_are_converted_to_the_chosen_unit(self):
+        data = {
+            "type": "RHF",
+            "energies": [-0.5, 0.25],
+            "occupations": [2.0, 0.0],
+        }
+        for unit, expected in (
+            ("eV", {"-13.61 eV", "6.80 eV"}),
+            ("Hartree", {"-0.5000 Ha", "0.2500 Ha"}),
+        ):
+            with self.subTest(unit=unit):
+                d = _make_dialog(data)
+                d.unit_combo = types.SimpleNamespace(currentText=lambda u=unit: u)
+                _install_stubs()
+                with patch.object(_FakePainter, "drawText") as draw:
+                    d.paintEvent(MagicMock())
+                drawn = {c.args[-1] for c in draw.call_args_list}
+                self.assertEqual(
+                    {t for t in drawn if re.fullmatch(r"-?[\d.]+ (eV|Ha)", t)}, expected
+                )
 
     def test_uhf_two_columns_no_crash(self):
         d = _make_dialog(UHF_DATA)
