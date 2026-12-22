@@ -283,6 +283,21 @@ class TestTddftResults(unittest.TestCase):
         self.assertIn("n/a", text)
         self.assertIn("455.63", text)
 
+    def test_spin_of_the_states_is_only_claimed_for_a_closed_shell(self):
+        for method, spin, multiplicity, note in (
+            ("RHF", 1, 1, "All states are singlets"),
+            ("UHF", 1, None, "NOT determined"),
+            ("UHF", 2, None, "NOT determined"),
+        ):
+            td = _make_td_obj([-0.9], oscs=[0.1])
+            config = {**_base_config(), "method": method, "spin": spin}
+            w, results, out_dir, _ = _run(config, FakeMF(e_tot=-1.0), td)
+            self.assertEqual(results["tddft_data"][0]["multiplicity"], multiplicity)
+            logs = " ".join(str(c) for c in w.log_signal.emit.call_args_list)
+            self.assertIn(note, logs)
+            with open(os.path.join(out_dir, "tddft_results.txt"), encoding="utf-8") as fh:
+                self.assertIn(note, fh.read())
+
     def test_text_and_json_files_written(self):
         td = _make_td_obj([-0.9], oscs=[0.1])
         _w, _results, out_dir, _ = _run(_base_config(), FakeMF(e_tot=-1.0), td)

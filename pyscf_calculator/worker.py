@@ -139,6 +139,21 @@ def _as_list(value):
     return value
 
 
+def tddft_spin_note(rows, reference=None):
+    """What is known about the spin of the excited states. reference: the
+    SCF type (RHF, UKS, ...) for a result that does not record the spin."""
+    recorded = any("multiplicity" in r for r in rows)
+    if recorded and all(r.get("multiplicity") == 1 for r in rows):
+        return "All states are singlets (closed-shell reference)."
+    if not recorded and reference not in ("UHF", "UKS", "ROHF", "ROKS"):
+        return "Spin of the states: not recorded in this result."
+    return (
+        "NOTE: the spin multiplicity of these states is NOT determined. With an "
+        "open-shell reference (UHF/UKS, ROHF/ROKS) triplet and other spin states "
+        "appear among the rest, also for a closed-shell molecule."
+    )
+
+
 def classify_mo_data(mo_energy, mo_occ):
     """(scf_type, mo_energy, mo_occ) with plain lists.
 
@@ -393,6 +408,45 @@ def kabsch_align(coords, ref):
     d = np.sign(np.linalg.det(vt.T @ u.T)) or 1.0
     rot = u @ np.diag([1.0, 1.0, d]) @ vt
     return (coords - c0) @ rot + r0
+
+
+# A cube and the editor show the same geometry when no atom is further off
+# than this (Angstrom).
+_SAME_GEOMETRY = 0.05
+
+
+def cube_geometry_note(cube_coords, mol):
+    """Why a surface does not lie on mol, or None when it does. cube_coords:
+    the atom positions in the cube file (Angstrom)."""
+    if cube_coords is None or not len(cube_coords) or mol is None:
+        return None
+    try:
+        shown = np.asarray(mol.GetConformer().GetPositions(), dtype=float)
+        atoms = np.asarray(cube_coords, dtype=float)
+    except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+        logger.warning("cube geometry not compared: %s", exc)
+        return None
+    if shown.shape != atoms.shape:
+        return (
+            "this surface belongs to another molecule than the one in the "
+            f"editor ({len(atoms)} atoms, not {len(shown)})."
+        )
+
+    def largest_move(coords):
+        return float(np.linalg.norm(coords - shown, axis=1).max())
+
+    moved = largest_move(atoms)
+    if moved <= _SAME_GEOMETRY:
+        return None
+    if largest_move(kabsch_align(atoms, shown)) <= _SAME_GEOMETRY:
+        return (
+            "this surface is out of place: the molecule in the editor was moved "
+            "or turned as a whole since the calculation."
+        )
+    return (
+        "this surface belongs to another geometry than the one in the editor "
+        f"(atoms up to {moved:.2f} \u00c5 apart)."
+    )
 
 
 def dipole_derivatives(mf):
@@ -703,7 +757,8 @@ def _log_to_file(worker, text):
 
 
 # {"status": "running" | "completed" | "stopped" | "failed", or "incomplete"
-# for a scan with missing points, "opt_converged": bool for an optimization}; folders of older versions do not have it.
+# for a scan with missing points, "opt_converged": bool for an optimization};
+# folders of older versions do not have it.
 _JOB_STATUS_FILE = "job_status.json"
 
 
@@ -728,7 +783,6 @@ class PySCFWorker(QThread):
         self._stop_requested = False
         self._stream = None  # Will hold StreamToSignal so GUI can invalidate it
         self._job_status = None
-        self._scan_points_done = 0
 
     def _parse_spin_2s(self) -> int:
         """Return 2S from the spin multiplicity stored in config."""
@@ -1254,12 +1308,6 @@ class PySCFWorker(QThread):
         try:
             if "Scan" in job_type:
                 self._run_scan_job(mol, mf, job_type)
-                if self.config.get("scan_params") and not self._stop_requested:
-                    # points that failed or were dropped are only in the log
-                    done = self._scan_points_done >= int(
-                        self.config["scan_params"]["steps"]
-                    )
-                    self._write_job_status("completed" if done else "incomplete")
                 return
 
             results = {}
@@ -1808,7 +1856,6 @@ class PySCFWorker(QThread):
         elif "Relaxed" in job_type:
             self.run_relaxed_scan(mol, mf, scan_params, results)
 
-        self._scan_points_done = len(results.get("scan_results") or [])
         results["out_dir"] = self.out_dir
         # What was scanned, so the profile plot can label its axis (also
         # after a reload).
@@ -1822,6 +1869,10 @@ class PySCFWorker(QThread):
             logger.warning("scan_info.json not written: %s", e_info)
 
         if not self._stop_requested:
+            # Points that failed or were dropped are otherwise only in the log.
+            # Before the signals: the viewer reads it when it opens the scan.
+            done = len(results.get("scan_results") or []) >= int(scan_params["steps"])
+            self._write_job_status("completed" if done else "incomplete")
             self.result_signal.emit(results)
             self.finished_signal.emit()
 
@@ -2252,7 +2303,13 @@ class PySCFWorker(QThread):
             td_obj.kernel()
             self._check_stop()
 
-            tddft_list = self._tddft_rows(td_obj, mf.e_tot)
+            # PySCF's default for a closed-shell reference is singlets only.
+            # An unrestricted / restricted open-shell one gives states of any
+            # spin, and PySCF reports no <S^2> for them.
+            singlets = method_name in ("RHF", "RKS") and (
+                getattr(td_obj, "singlet", True) is not False
+            )
+            tddft_list = self._tddft_rows(td_obj, mf.e_tot, 1 if singlets else None)
             results["tddft_data"] = tddft_list
             self._save_tddft(tddft_list)
         except InterruptedError:
@@ -2290,8 +2347,9 @@ class PySCFWorker(QThread):
             return [bool(arr[0])] * n
         return [True] * n
 
-    def _tddft_rows(self, td_obj, e_ground):
-        """Per-state rows (logged as a table): eV, nm, oscillator strength."""
+    def _tddft_rows(self, td_obj, e_ground, multiplicity=None):
+        """Per-state rows (logged as a table): eV, nm, oscillator strength.
+        multiplicity: that of all the states, or None when it is not known."""
         energies_exc = _as_list(td_obj.e_tot)
         if isinstance(energies_exc, float):
             energies_exc = [energies_exc]
@@ -2367,9 +2425,11 @@ class PySCFWorker(QThread):
                     "wavelength_nm": exc_nm,
                     "oscillator_strength": osc,
                     "converged": conv[i],
+                    "multiplicity": multiplicity,
                 }
             )
         self._log("-" * 45 + "\n")
+        self._log(tddft_spin_note(rows) + "\n")
         if n_near_zero:
             self._log(
                 f"WARNING: {n_near_zero} state"
@@ -2416,6 +2476,7 @@ class PySCFWorker(QThread):
                     )
                     mark = "" if r.get("converged", True) else "  (not converged)"
                     f.write(f"{r['state']:<6} {ev_txt} {nm_txt} {osc_txt}{mark}\n")
+                f.write("-" * 45 + "\n" + tddft_spin_note(rows) + "\n")
             self._log(f"TDDFT results saved to: {res_file}\n")
         except OSError as e_save:
             self._log(f"Warning: Failed to save TDDFT text result: {e_save}\n")

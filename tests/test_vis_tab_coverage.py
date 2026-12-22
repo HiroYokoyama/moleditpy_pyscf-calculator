@@ -105,6 +105,8 @@ _vis_tab_mod = _load_module_direct(
     os.path.join("pyscf_calculator", "vis_tab.py"),
     "pyscf_calculator_vis_tab_coverage_under_test",
 )
+_vis_tab_mod.cube_geometry_note = lambda coords, mol: None
+_vis_tab_mod.tddft_spin_note = lambda rows, reference=None: "spin note"
 # The real (pure-Python) trajectory reader; vis_tab's relative import of it
 # fails when the module is loaded outside its package.
 _real_utils = _load_module_direct(
@@ -1137,6 +1139,7 @@ class TestAddCustomMo(unittest.TestCase):
 
     def test_digit_resolves_relative_display_label(self):
         vt = _make_vis_tab(mo_data={"occupations": [2, 2, 0, 0]})
+        _vis_tab_mod.PropertyWorker.orbital_index.return_value = 0
         vt.mo_input.text.return_value = "1"
         vt.add_custom_mo()
         item = vt.orb_list.item(0)
@@ -1629,7 +1632,7 @@ class TestFinalizeLoad(unittest.TestCase):
         ):
             vt.finalize_load({"tddft_data": rows})
         fake_mod.TddftTable.assert_called_once_with(
-            vt.context.get_main_window.return_value, rows
+            vt.context.get_main_window.return_value, rows, note="spin note"
         )
         self.assertIs(vt.tddft_dlg, fake_mod.TddftTable.return_value)
         vt.tddft_dlg.show.assert_called_once()

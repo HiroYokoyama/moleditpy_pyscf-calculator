@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ._qt_callbacks import connect_queued
+from ._qt_callbacks import connect_queued, guard_quit
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +58,12 @@ try:
         update_molecule_from_xyz,
     )
     from .vis import CubeVisualizer, MappedVisualizer
-    from .worker import LoadWorker, PropertyWorker
+    from .worker import (
+        LoadWorker,
+        PropertyWorker,
+        cube_geometry_note,
+        tddft_spin_note,
+    )
 except ImportError:
     LoadWorker = None
     PropertyWorker = None
@@ -70,6 +75,8 @@ except ImportError:
     read_xyz_frames = None
     has_atoms_of_xyz = None
     default_isovalue = None
+    cube_geometry_note = None
+    tddft_spin_note = None
 
 try:
     from .freq_vis import FreqVisualizer
@@ -422,6 +429,7 @@ class VisTab(QWidget):
 
         self.log(f"\nLoading result from: {d}...")
         self.parent_dialog.progress_bar.show()
+        guard_quit(self.load_worker)
         self.load_worker.start()
 
     def load_scan_results(self, result_dir, update_structure=True):
@@ -468,9 +476,14 @@ class VisTab(QWidget):
             )
         except Exception as e:  # widget construction; re-raised with context
             raise RuntimeError(f"Failed to open scan dialog: {e}") from e
+        problem = self._scan_problem(result_dir)
+        if problem:
+            dlg.setWindowTitle(f"{dlg.windowTitle()} ({problem})")
         dlg.show()
         self.scan_dlg = dlg  # keep a reference
         self.log(f"Scan results loaded: {len(scan_results)} steps")
+        if problem:
+            self.log(f"WARNING: {os.path.basename(result_dir)}: {problem}.")
 
         # Mark history as changed for saving
         if getattr(self, "_history_changed", False):
@@ -709,6 +722,21 @@ class VisTab(QWidget):
         self.lbl_struct_source.setText(f"Structure Source: {self._geom_source}")
         self.parent_dialog.save_settings()
 
+    @classmethod
+    def _scan_problem(cls, result_dir):
+        """What is wrong with a scan folder, or None."""
+        path = os.path.join(result_dir, "job_status.json")
+        if not os.path.exists(path):
+            return None
+        try:
+            status = LoadWorker._read_json(path)
+        except (OSError, ValueError, TypeError) as exc:
+            logger.warning("%s not readable: %s", path, exc)
+            return None
+        if cls._job_problem(status):
+            return "scan INCOMPLETE: not all of its points were calculated"
+        return None
+
     @staticmethod
     def _job_problem(job_status):
         """What is wrong with a job folder according to its job_status.json,
@@ -790,7 +818,12 @@ class VisTab(QWidget):
                 from .tddft_table import TddftTable
 
                 self.tddft_dlg = TddftTable(
-                    self.context.get_main_window(), result_data["tddft_data"]
+                    self.context.get_main_window(),
+                    result_data["tddft_data"],
+                    note=tddft_spin_note(
+                        result_data["tddft_data"],
+                        result_data.get("scf_type"),
+                    ),
                 )
                 self.tddft_dlg.show()
             except Exception as e:  # noqa: BLE001 -- Qt slot: an escaping exception aborts the host app (PySide6)
@@ -1184,6 +1217,7 @@ class VisTab(QWidget):
 
         self.btn_run_analysis.setEnabled(False)
         self.parent_dialog.progress_bar.show()
+        guard_quit(self.prop_worker)
         self.prop_worker.start()
 
     def generate_specific_orbital(self, index, label=None, spin_suffix=""):
@@ -1333,6 +1367,16 @@ class VisTab(QWidget):
             except Exception as e2:  # noqa: BLE001 -- Qt slot: see above
                 self.log(f"Error loading visualization file: {e2}")
 
+    def _warn_if_moved(self, visualizer):
+        """Say that the surface just drawn does not lie on the editor's
+        molecule."""
+        note = cube_geometry_note(
+            getattr(visualizer, "atom_coords", None), self.context.current_molecule
+        )
+        if note:
+            self.log(f"WARNING: {note}")
+            self.context.show_status_message(note, 8000)
+
     def switch_to_standard_mode(self, path):
         self.mode = "standard"
         self.vis_controls.show()
@@ -1374,6 +1418,7 @@ class VisTab(QWidget):
         finally:
             self.iso_spin.blockSignals(False)
         self.update_visualization()
+        self._warn_if_moved(self.visualizer)
         return True
 
     def switch_to_mapped_mode(self, surf_file, prop_file):
@@ -1410,6 +1455,7 @@ class VisTab(QWidget):
         p_min, p_max = self.mapped_visualizer.get_mapped_range(0.004)
         self._set_mapped_range(*self._symmetric_range(p_min, p_max))
         self.update_mapped_vis()
+        self._warn_if_moved(self.mapped_visualizer)
         return True
 
     @staticmethod
@@ -1562,6 +1608,21 @@ class VisTab(QWidget):
             return "", ""
         return f"MO {idx + 1}_{labels[idx]}", f"{labels[idx]} (Index {idx + 1})"
 
+    def _has_orbital(self, text):
+        """False when a typed MO number or HOMO/LUMO label lies outside the
+        orbitals of a closed-shell or unrestricted result."""
+        occ = self.mo_data.get("occupations") if self.mo_data else None
+        if occ is None or len(occ) == 0:
+            return True  # nothing to check against; the worker still does
+        spin = re.match(r"^\d+([aAbB])$", text)
+        if isinstance(occ[0], (list, tuple)):  # one list per spin
+            occ = occ[min(1, len(occ) - 1) if spin and spin.group(1) in "bB" else 0]
+        idx = PropertyWorker.orbital_index(
+            text.upper().rstrip("AB") if spin else text.upper(),
+            *PropertyWorker._find_homo_lumo_1d(occ),
+        )
+        return 0 <= idx < len(occ)
+
     def add_custom_mo(self):
         text = self.mo_input.text().strip()
         if not text:
@@ -1584,7 +1645,8 @@ class VisTab(QWidget):
 
         open_shell = self._restricted_open_shell_mo(text)
         if open_shell == ("", "") or (
-            open_shell is None and text.upper().startswith("SOMO")
+            open_shell is None
+            and (text.upper().startswith("SOMO") or not self._has_orbital(text))
         ):
             QMessageBox.warning(
                 self, "Invalid Input", f"This result has no orbital {text}."

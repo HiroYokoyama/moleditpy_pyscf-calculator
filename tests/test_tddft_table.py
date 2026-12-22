@@ -69,6 +69,7 @@ def _install_stubs():
         "QVBoxLayout",
         "QHBoxLayout",
         "QTableWidget",
+        "QLabel",
         "QPushButton",
         "QMessageBox",
         "QFileDialog",

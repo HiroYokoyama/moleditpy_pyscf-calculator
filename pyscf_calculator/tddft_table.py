@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
+    QLabel,
     QMessageBox,
     QPushButton,
     QTableWidget,
@@ -46,11 +47,12 @@ _UNCONVERGED_TIP = (
 
 
 class TddftTable(QDialog):
-    def __init__(self, parent=None, results=None):
+    def __init__(self, parent=None, results=None, note=""):
         super().__init__(parent)
         self.setWindowTitle("TDDFT Results")
         self.resize(600, 400)
         self.results = results  # List of dicts
+        self.note = note  # what is known about the spin of the states
 
         # Modeless dialog needs to delete on close?
         # Or kept alive by parent? parent keeps reference.
@@ -62,6 +64,11 @@ class TddftTable(QDialog):
 
     def init_ui(self):
         layout = QVBoxLayout(self)
+
+        if self.note:
+            self.lbl_note = QLabel(self.note)
+            self.lbl_note.setWordWrap(True)
+            layout.addWidget(self.lbl_note)
 
         # Table
         self.table = QTableWidget()

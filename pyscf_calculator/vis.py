@@ -164,6 +164,12 @@ def parse_cube_data(filename):
     }
 
 
+def atom_coordinates(meta):
+    """(N, 3) atom positions of a parsed cube, in Angstrom."""
+    coords = np.array([xyz for _z, xyz in meta["atoms"]], dtype=float).reshape(-1, 3)
+    return coords if meta["is_angstrom_header"] else coords * 0.529177210903
+
+
 def dataset_note(meta, filename=None):
     """A line saying which data set of a multi-data-set cube is shown,
     or None for an ordinary single-data-set cube."""
@@ -263,12 +269,13 @@ class CubeVisualizer(_Visualizer):
         self.dataset_ids = []
 
     def load_file(self, filename):
-        self.current_grid = None
+        self.current_grid = self.atom_coords = None
         self.last_error = self.load_note = None
         self.dataset_ids = []
         try:
             meta = parse_cube_data(filename)
             self.current_grid = build_grid_from_meta(meta)
+            self.atom_coords = atom_coordinates(meta)
         except _CUBE_ERRORS as e:
             logger.warning("Error loading cube: %s", e)
             self.last_error = str(e) or type(e).__name__
@@ -344,7 +351,7 @@ class MappedVisualizer(_Visualizer):
         self.load_note = None
 
     def load_files(self, surf_file, prop_file):
-        self.grid_surf = self.grid_prop = None
+        self.grid_surf = self.grid_prop = self.atom_coords = None
         self.last_error = self.load_note = None
         try:
             meta_surf = parse_cube_data(surf_file)
@@ -365,6 +372,7 @@ class MappedVisualizer(_Visualizer):
         ]
         self.load_note = " ".join(notes) or None
         self.grid_surf, self.grid_prop = grid_surf, grid_prop
+        self.atom_coords = atom_coordinates(meta_surf)
         flat_s = self.grid_surf.point_data["values"]
         if len(flat_s) > 0:
             self.data_surf_max = float(np.max(np.abs(flat_s)))

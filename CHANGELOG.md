@@ -27,7 +27,14 @@ From a multi-agent review of the whole plugin.
 - Restricted open shell: a typed HOMO, HOMO-n or orbital number now means the same orbital as in the list, the diagram and the cube names; SOMO and SOMO-n are accepted, and orbitals the result does not have are refused.
 - TDDFT oscillator strengths that could not be computed are shown as "n/a", not as 0. Missing IR intensities are now explained in the log.
 - Clicking a cube again redraws it after the frequency viewer or the editor removed its surface. Loading a scan folder closes the frequency viewer.
-- The dialog opens with a damaged `settings.json`, and a "false" in it no longer counts as true. Settings changed before closing the dialog are kept, except charge and multiplicity; Auto Detect, which then runs, still turns UKS/UHF into RKS/RHF for an even number of electrons.
+- The dialog opens with a damaged `settings.json`, and a "false" in it no longer counts as true. Settings changed before closing the dialog are kept, except charge and multiplicity.
+- The Auto Detect that runs when the dialog opens no longer turns a UKS/UHF you chose into RKS/RHF for an even number of electrons, which silently ended a broken-symmetry setup. It only takes back a UKS/UHF that it set itself for a radical. The Auto Detect button works as before.
+- **Misleading display, up to 5.1.3: TDDFT/TDHF tables did not say that the spin of the states is unknown with an open-shell reference** (UHF/UKS, ROHF/ROKS), where triplets appear among the singlets. The table, the log and `tddft_results.txt` now say so, or say that all states are singlets for a closed-shell reference.
+- **Crash, up to 5.1.3: quitting MoleditPy during a calculation could abort the process.** The calculation is now asked to stop, for up to 5 seconds; a step that takes longer ends with the application.
+- A surface drawn over a molecule that was moved, distorted or replaced since the calculation is reported in the log and the status bar.
+- The frequency viewer stops, with a note, when the molecule in the editor is replaced. It kept drawing the old one over it.
+- Orbital numbers and HOMO/LUMO labels that the result does not have are refused for RHF/RKS and UHF/UKS too, before a cube job starts.
+- A stopped or partial scan that is loaded again says that it is incomplete, in the log and the window title.
 - Pressing Esc in the scan viewer while it played hid the window, and the animation went on moving the molecule in the editor. Esc now closes it like the Close button.
 - GIF exports are limited to 50 FPS, the fastest that viewers play as asked. "Freq Scale" says that it does not scale the thermochemistry. The thermochemistry table shows a linear molecule's infinite rotational constant.
 - Messages written after Stop reach `pyscf.out`, and a late "finished" or error signal of a stopped job is ignored.
