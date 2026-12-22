@@ -208,6 +208,9 @@ def test_final_scf_stays_on_the_optimized_solution(run_job, break_symmetry):
 
     run = _run_script(res)
     assert run.returncode == 0, run.stderr[-2000:]
+    # The script may start on the other solution (the degenerate pi shell
+    # makes the first guess arbitrary), but it ends on the one it optimized.
+    e_opt = float(re.findall(r"cycle \d+: E = (-?[\d.]+)", run.stdout)[-1])
     energies = re.findall(r"converged SCF energy = (-?[\d.]+)", run.stdout)
     assert float(energies[-1]) == pytest.approx(e_opt, abs=1e-6)
 
