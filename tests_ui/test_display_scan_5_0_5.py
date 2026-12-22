@@ -209,3 +209,23 @@ def test_save_csv_names_units_and_adds_the_plotted_energy(make_dialog, sr, tmp_p
     with open(path, encoding="utf-8") as fh:
         header = next(csv.reader(fh))
     assert header == ["step", "value", "energy (Hartree)", "converged"]
+
+
+# 9. Esc ---------------------------------------------------------------------
+
+
+def test_esc_stops_the_animation(make_dialog, context, app):
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtWidgets import QApplication
+
+    dlg = make_dialog(context=context)
+    dlg.show()
+    dlg.toggle_play()
+    esc = QKeyEvent(
+        QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier
+    )
+    QApplication.sendEvent(dlg, esc)
+    assert not dlg.isVisible()
+    assert not dlg.is_playing and not dlg.timer.isActive()
+    assert dlg._is_closing  # what ends a GIF export

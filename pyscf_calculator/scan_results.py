@@ -689,6 +689,11 @@ class ScanResultDialog(QDialog):
             next_idx = 0  # Loop
         self.set_frame(next_idx)
 
+    def reject(self):
+        """Esc only hides a dialog: close it, or the animation would go on
+        moving the editor's molecule with no way to stop it."""
+        self.close()
+
     def closeEvent(self, event):
         """Stop animation before closing dialog."""
         self._is_closing = True
