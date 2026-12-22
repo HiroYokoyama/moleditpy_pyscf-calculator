@@ -473,13 +473,7 @@ def vis(plugin, monkeypatch, tmp_path):
         raising=False,
     )
     tab = mod.VisTab.__new__(mod.VisTab)
-    for name in (
-        "context parent_dialog visualizer mapped_visualizer btn_show_diagram "
-        "btn_run_analysis btn_show_thermo btn_load_geom result_path_display "
-        "lbl_struct_source vis_controls mapped_group file_list orb_list "
-        "clear_3d_actors close_result_windows populate_analysis_options "
-        "finalize_load update_geometry load_worker disable_existing_analysis_items"
-    ).split():
+    for name in ["context", "parent_dialog", "visualizer", "mapped_visualizer", "btn_show_diagram", "btn_run_analysis", "btn_show_thermo", "btn_load_geom", "result_path_display", "lbl_struct_source", "vis_controls", "mapped_group", "file_list", "orb_list", "clear_3d_actors", "close_result_windows", "populate_analysis_options", "finalize_load", "update_geometry", "load_worker", "disable_existing_analysis_items"]:
         setattr(tab, name, MagicMock())
     tab.freq_vis = tab.freq_dock = None
     tab.parent_dialog.closing = tab.load_worker._stop_requested = False

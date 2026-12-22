@@ -4,7 +4,6 @@ import threading
 from types import SimpleNamespace
 
 import pytest
-
 from conftest import _flush_widget_deletions, pump_until
 
 XYZ_START = "3\nstart\nO 0 0 0.117\nH 0 0.800 -0.469\nH 0 -0.800 -0.469\n"

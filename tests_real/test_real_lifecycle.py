@@ -12,7 +12,14 @@ pytest.importorskip("rdkit")
 pytest.importorskip("geometric")
 pytest.importorskip("PySide6.QtCore")
 
-from conftest import XYZ_H2, XYZ_H2O, JobResult, _collect, base_config, load_plugin_modules
+from conftest import (
+    XYZ_H2,
+    XYZ_H2O,
+    JobResult,
+    _collect,
+    base_config,
+    load_plugin_modules,
+)
 
 STRETCHED_H2O = XYZ_H2O.replace("0.755453", "0.900000")
 
