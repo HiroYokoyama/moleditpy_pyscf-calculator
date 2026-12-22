@@ -19,6 +19,7 @@ From a multi-agent review of the whole plugin.
 - **Crash, up to 5.1.3: pressing Esc in the dialog during a calculation and opening it again from the menu could abort the whole application,** or lose the result and the log. The running dialog is now shown again.
 - A stopped, failed or unconverged optimization is no longer put into the editor as "optimized" when its folder is loaded. Every job folder now has a `job_status.json`; folders without one load as before.
 - Opening a project while a calculation ran, and then saving it, replaced its PySCF settings and result history with defaults. Its settings are now applied once the calculation has stopped.
+- Opening a project while a result was still loading or cubes were being generated showed a "Busy" warning and never loaded the project's own result. It is now loaded when the worker has finished.
 - With a relative output folder, opening a project resolved its result history against the wrong folder.
 - An optimization result no longer replaces the molecule in the editor when its atoms were changed during the run; "Load Optimized Structure" still offers it.
 - After an optimization or relaxed scan, the log messages of the host and of other plugins disappeared; geomeTRIC had replaced their logging handlers.
@@ -26,7 +27,8 @@ From a multi-agent review of the whole plugin.
 - Restricted open shell: a typed HOMO, HOMO-n or orbital number now means the same orbital as in the list, the diagram and the cube names; SOMO and SOMO-n are accepted, and orbitals the result does not have are refused.
 - TDDFT oscillator strengths that could not be computed are shown as "n/a", not as 0. Missing IR intensities are now explained in the log.
 - Clicking a cube again redraws it after the frequency viewer or the editor removed its surface. Loading a scan folder closes the frequency viewer.
-- The dialog opens with a damaged `settings.json`, and a "false" in it no longer counts as true. Settings changed before closing the dialog are kept, except charge and multiplicity.
+- The dialog opens with a damaged `settings.json`, and a "false" in it no longer counts as true. Settings changed before closing the dialog are kept, except charge and multiplicity; Auto Detect, which then runs, still turns UKS/UHF into RKS/RHF for an even number of electrons.
+- Pressing Esc in the scan viewer while it played hid the window, and the animation went on moving the molecule in the editor. Esc now closes it like the Close button.
 - GIF exports are limited to 50 FPS, the fastest that viewers play as asked. "Freq Scale" says that it does not scale the thermochemistry. The thermochemistry table shows a linear molecule's infinite rotational constant.
 - Messages written after Stop reach `pyscf.out`, and a late "finished" or error signal of a stopped job is ignored.
 
