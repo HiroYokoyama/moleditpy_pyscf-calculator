@@ -79,7 +79,7 @@ _THERMO_SYMM_TOL = 1e-2
 # rotor. PySCF wants ~1e-5: a linear molecule from an editor or an optimizer
 # (whose gradient threshold leaves soft bends up to a few 1e-2 Bohr open) then
 # loses a bending mode and gets the entropy of an asymmetric top. No bent
-# minimum comes near it (2.6 degrees for CO2).
+# minimum comes near it (3.9 degrees for CO2).
 _LINEAR_TOL = 0.05
 
 # Refractive indices (Minnesota Solvent Descriptor Database, as in PySCF).
@@ -102,9 +102,11 @@ _REFRACTIVE_INDEX = {
 _STATIONARY_GMAX = 4.5e-4
 
 
-# The SCF at the optimized geometry must give the optimizer's last energy.
-# The DFT grid alone moves it by up to ~1e-5 Eh when the frame turns.
-_SAME_STATE_EH = 1e-4
+# The SCF at the optimized geometry must give the optimizer's last energy (Eh).
+# With a functional the DFT grid moves it when the structure is turned back
+# into the editor's frame: 1e-3 Eh for M06-2X on a coarse grid.
+_SAME_STATE_HF = 1e-4
+_SAME_STATE_KS = 2e-3
 
 # Imaginary modes smaller than this (cm^-1) are treated as numerical noise.
 _IMAG_NOISE_CM = 20.0
@@ -319,6 +321,12 @@ def rotational_symmetry_number(mol, tol=_THERMO_SYMM_TOL):
         return thermo.rotational_symmetry_number(symm_mol)
     finally:
         symm_geom.TOLERANCE = old
+
+
+def _has_symmetry(mol):
+    """True for a mol with point-group symmetry (True, or a group's name)."""
+    symmetry = getattr(mol, "symmetry", False)
+    return isinstance(symmetry, (bool, str)) and bool(symmetry)
 
 
 def linear_rotor(mol, tol=_LINEAR_TOL):
@@ -694,8 +702,8 @@ def _log_to_file(worker, text):
         worker.log_signal.emit(text)
 
 
-# {"status": "running" | "completed" | "stopped" | "failed", "opt_converged":
-# bool for an optimization}; folders of older versions do not have it.
+# {"status": "running" | "completed" | "stopped" | "failed", or "incomplete"
+# for a scan with missing points, "opt_converged": bool for an optimization}; folders of older versions do not have it.
 _JOB_STATUS_FILE = "job_status.json"
 
 
@@ -720,6 +728,7 @@ class PySCFWorker(QThread):
         self._stop_requested = False
         self._stream = None  # Will hold StreamToSignal so GUI can invalidate it
         self._job_status = None
+        self._scan_points_done = 0
 
     def _parse_spin_2s(self) -> int:
         """Return 2S from the spin multiplicity stored in config."""
@@ -1246,7 +1255,11 @@ class PySCFWorker(QThread):
             if "Scan" in job_type:
                 self._run_scan_job(mol, mf, job_type)
                 if self.config.get("scan_params") and not self._stop_requested:
-                    self._write_job_status("completed")
+                    # points that failed or were dropped are only in the log
+                    done = self._scan_points_done >= int(
+                        self.config["scan_params"]["steps"]
+                    )
+                    self._write_job_status("completed" if done else "incomplete")
                 return
 
             results = {}
@@ -1622,8 +1635,16 @@ class PySCFWorker(QThread):
         treatment of linear molecules, isotopes and the symmetry number."""
         b = ["", "# Frequencies and thermochemistry", "from pyscf.hessian import thermo"]
         if numerical:
+            b.append("from pyscf.tools import finite_diff")
+            if _has_symmetry(mol):
+                b += [
+                    "# without symmetry, which would undo a linear molecule's displacements",
+                    "mol = mol.copy()",
+                    "mol.symmetry = False",
+                    "mol.build(False, False)",
+                    "mf = run_scf(make_mf(mol), dm0=np.asarray(mf.make_rdm1()))",
+                ]
             b += [
-                "from pyscf.tools import finite_diff",
                 "mf.conv_tol = min(mf.conv_tol, 1e-10)",
                 "mf.conv_tol_grad = min(getattr(mf, 'conv_tol_grad', None) or 1e-5, 1e-6)",
                 "hessian = finite_diff.Hessian(mf.nuc_grad_method()).kernel()",
@@ -1787,6 +1808,7 @@ class PySCFWorker(QThread):
         elif "Relaxed" in job_type:
             self.run_relaxed_scan(mol, mf, scan_params, results)
 
+        self._scan_points_done = len(results.get("scan_results") or [])
         results["out_dir"] = self.out_dir
         # What was scanned, so the profile plot can label its axis (also
         # after a reload).
@@ -1899,13 +1921,15 @@ class PySCFWorker(QThread):
             self._run_scf(mf, mol, method_name)
             return
         dm_opt, e_opt = state
+        tol = _SAME_STATE_KS if "KS" in method_name else _SAME_STATE_HF
         self._run_scf(mf, mol, method_name, dm0=dm_opt)
-        if abs(mf.e_tot - e_opt) <= _SAME_STATE_EH:
+        if abs(mf.e_tot - e_opt) <= tol:
             return
         # A frame turned far from the optimizer's makes dm_opt a poor guess.
         e_seeded = mf.e_tot
+        mf.mo_coeff = mf.mo_occ = None  # else PySCF restarts from them
         self._run_scf(mf, mol, method_name, force=True)
-        if abs(mf.e_tot - e_opt) <= _SAME_STATE_EH:
+        if abs(mf.e_tot - e_opt) <= tol:
             return
         if abs(e_seeded - e_opt) < abs(mf.e_tot - e_opt):
             self._run_scf(mf, mol, method_name, dm0=dm_opt, force=True)
@@ -2021,7 +2045,8 @@ class PySCFWorker(QThread):
         self._dip_deriv = None
         if self._wants_numerical_hessian():
             dipoles = []
-            h_fd = self._numerical_hessian_obj(mf, mol, dipoles=dipoles)
+            mf_fd, mol_fd = self._without_symmetry(mf, mol)
+            h_fd = self._numerical_hessian_obj(mf_fd, mol_fd, dipoles=dipoles)
             hess = h_fd.kernel()
             self._dip_deriv = self._dipole_derivatives_from_fd(
                 dipoles, mol.natm, float(getattr(h_fd, "displacement", 1e-3))
@@ -2056,6 +2081,25 @@ class PySCFWorker(QThread):
             "to compute it by finite differences.\n"
         )
         raise _FrequencySkipped("Frequency Analysis Skipped (Solvent Not Supported)")
+
+    def _without_symmetry(self, mf, mol):
+        """(mf, mol), or for a point-group symmetry job both without symmetry.
+
+        PySCF still finds a linear molecule linear when a finite difference
+        moves an atom 1e-3 Bohr off the axis, and then projects away the very
+        gradient that the step was for: the bending modes came out as ~0."""
+        if not _has_symmetry(mol):
+            return mf, mol
+        self._log("Finite differences run without point-group symmetry.\n")
+        mol_c1 = mol.copy()
+        mol_c1.symmetry = False
+        mol_c1.build(False, False)
+        method_name = self._method_name
+        mf_c1 = self._new_step_mf(
+            mol_c1, method_name, self.config.get("functional", "b3lyp")
+        )
+        self._run_scf(mf_c1, mol_c1, method_name, dm0=np.asarray(mf.make_rdm1()))
+        return mf_c1, mol_c1
 
     def _analytic_dipole_derivatives(self, mf):
         """dipole_derivatives(mf), or None (logged) when it cannot be done,

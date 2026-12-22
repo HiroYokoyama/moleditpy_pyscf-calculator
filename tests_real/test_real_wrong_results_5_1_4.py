@@ -183,6 +183,77 @@ def test_solvated_frequency_script_ends_cleanly(run_job):
         assert "Frequencies skipped" in run.stderr
 
 
+HCN = "3\nHCN\nC 0 0 0\nN 0 0 1.153\nH 0 0 -1.07"
+
+
+def test_symmetry_does_not_undo_the_finite_differences(run_job):
+    """With symmetry on, the bending modes of an exactly linear molecule came
+    out as ~10 cm^-1 (HCN) instead of 952 from the numerical Hessian."""
+    kw = {"job_type": "Frequency", "hessian": "Numerical"}
+    plain = run_job(HCN, **kw)
+    symm = run_job(HCN, symmetry=True, **kw)
+    assert "Point-group symmetry: Coov" in symm.log
+    a, b = symm.results, plain.results
+    np.testing.assert_allclose(a["freq_data"]["freqs"], b["freq_data"]["freqs"], atol=1.0)
+    np.testing.assert_allclose(
+        a["freq_data"]["intensities"], b["freq_data"]["intensities"], atol=0.5
+    )
+    assert a["freq_data"]["freqs"][0] > 500
+    assert a["thermo_data"]["G_tot"][0] == pytest.approx(
+        b["thermo_data"]["G_tot"][0], abs=1e-5
+    )
+    run = _run_script(symm)
+    assert run.returncode == 0, run.stderr[-2000:]
+    assert _script_value(run.stdout, "Gibbs free energy [Eh]") == pytest.approx(
+        a["thermo_data"]["G_tot"][0], abs=2e-5
+    )
+
+
+def test_solvated_frequencies_of_a_linear_molecule_with_symmetry(run_job):
+    """Solvated frequencies need the numerical Hessian."""
+    res = run_job(
+        HCN, job_type="Frequency", hessian="Numerical", symmetry=True, solvent="Toluene"
+    )
+    freqs = res.results["freq_data"]["freqs"]
+    assert len(freqs) == 4
+    assert freqs[0] > 500 and freqs[1] == pytest.approx(freqs[0], abs=2.0)
+
+
+def _final_scf(mol, method, dm_opt, e_opt):
+    """(mf, log) of the SCF after an optimization that ended with e_opt."""
+    worker, _ = load_plugin_modules()
+    w = worker.PySCFWorker("", {"method": method, "break_symmetry": False, "spin": 1})
+    logs = []
+    w.log_signal.connect(logs.append)
+    w._opt_state = (np.asarray(dm_opt), e_opt)
+    mf = scf.UHF(mol) if method == "UHF" else dft.RKS(mol, xc="pbe")
+    w._run_final_scf(mf, mol, method)
+    return mf, "".join(logs)
+
+
+def test_final_scf_recovers_from_a_bad_seed(qcore):
+    """The retry must not restart from the orbitals of the failed attempt."""
+    mol = gto.M(atom="H 0 0 0; H 0 0 2.5", basis="sto-3g", verbose=0)
+    ref = scf.UHF(mol).run()  # the default guess keeps the symmetric state
+    dm = np.array(ref.get_init_guess(key="minao"))
+    dm[1][:1, :1] = 0.0
+    seed = scf.UHF(mol)
+    seed.kernel(dm0=dm)
+    assert seed.e_tot < ref.e_tot - 1e-3
+    mf, log = _final_scf(mol, "UHF", seed.make_rdm1(), ref.e_tot)
+    assert mf.e_tot == pytest.approx(ref.e_tot, abs=1e-7)
+    assert "another electronic state" not in log
+
+
+def test_final_scf_warns_about_another_state_but_not_about_the_grid(qcore):
+    """Turning the frame back moves a coarse-grid energy by ~1e-3 Eh."""
+    mol = gto.M(atom="H 0 0 0; H 0 0 0.74", basis="sto-3g", verbose=0)
+    ref = dft.RKS(mol, xc="pbe").run()
+    for shift, warned in ((1e-3, False), (1e-2, True)):
+        _, log = _final_scf(mol, "RKS", ref.make_rdm1(), ref.e_tot - shift)
+        assert ("another electronic state" in log) is warned
+
+
 @pytest.mark.parametrize("break_symmetry", [False, True])
 def test_final_scf_stays_on_the_optimized_solution(run_job, break_symmetry):
     """Singlet O2 has several UHF solutions; a fresh guess at the optimized

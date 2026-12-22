@@ -122,6 +122,24 @@ def test_stop_during_a_scan_is_recorded(tmp_path):
     assert "stopped" in out and "Scan results saved to" in out
 
 
+def test_scan_with_missing_points_is_recorded(run_job, monkeypatch):
+    worker, _ = load_plugin_modules()
+    real = worker.PySCFWorker._scan_point_scf
+    calls = []
+
+    def fails_at_point_2(self, *args):
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("no SCF here")
+        return real(self, *args)
+
+    monkeypatch.setattr(worker.PySCFWorker, "_scan_point_scf", fails_at_point_2)
+    params = {"type": "Dist", "atoms": [0, 1], "start": 0.6, "end": 1.0, "steps": 3}
+    res = run_job(XYZ_H2, job_type="Rigid Surface Scan", scan_params=params)
+    assert len(res.results["scan_results"]) == 1
+    assert _status(res.results["out_dir"]) == {"status": "incomplete"}
+
+
 def test_has_atoms_of_xyz():
     from rdkit import Chem
 
