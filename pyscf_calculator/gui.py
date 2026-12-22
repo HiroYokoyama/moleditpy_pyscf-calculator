@@ -70,12 +70,25 @@ _GETTERS = {
     "float": lambda w: w.value(),
     "bool": lambda w: w.isChecked(),
 }
+
+
+def _as_bool(value):
+    """A stored on/off setting; a hand-edited "false" must not read as True."""
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("true", "false"):
+            return text == "true"
+    elif isinstance(value, (bool, int)):
+        return bool(value)
+    raise ValueError(f"not true or false: {value!r}")
+
+
 _SETTERS = {
     "combo": lambda w, v: w.setCurrentText(str(v)),
     "line": lambda w, v: w.setText(str(v)),
     "int": lambda w, v: w.setValue(int(v)),
     "float": lambda w, v: w.setValue(float(v)),
-    "bool": lambda w, v: w.setChecked(bool(v)),
+    "bool": lambda w, v: w.setChecked(_as_bool(v)),
 }
 
 
@@ -94,8 +107,8 @@ def _same_value(kind, wanted, got):
         if kind == "float":
             return abs(float(wanted) - float(got)) <= 1e-9 * max(1.0, abs(float(wanted)))
         if kind == "bool":
-            return bool(wanted) == bool(got)
-    except (TypeError, ValueError):
+            return _as_bool(wanted) == bool(got)
+    except (TypeError, ValueError, OverflowError):
         return False
     return str(wanted) == str(got)
 
@@ -116,7 +129,7 @@ def _write_fields(calc_tab, values):
         widget = getattr(calc_tab, attr)
         try:
             _SETTERS[kind](widget, values[key])
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             logger.warning("ignoring stored %s=%r: %s", key, values[key], exc)
         try:
             shown = _GETTERS[kind](widget)
@@ -401,8 +414,11 @@ class PySCFDialog(QDialog):
         if os.path.exists(json_path):
             try:
                 with open(json_path, "r", encoding="utf-8") as f:
-                    defaults.update(json.load(f))
-            except (OSError, ValueError) as _e:
+                    user_defaults = json.load(f)
+                if not isinstance(user_defaults, dict):
+                    raise TypeError(f"{json_path} is not a JSON object")
+                defaults.update(user_defaults)
+            except (OSError, ValueError, TypeError) as _e:
                 logger.warning("user defaults not readable: %s", _e)
 
         if getattr(self, "calc_tab", None) is None:
