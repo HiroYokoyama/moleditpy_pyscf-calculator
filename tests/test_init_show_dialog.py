@@ -111,6 +111,7 @@ _INIT_MODULE_NAME = "pyscf_calculator_init_show_dialog_under_test"
 _MockDialogClass = MagicMock(name="PySCFDialog")
 _mock_gui_module = MagicMock()
 _mock_gui_module.PySCFDialog = _MockDialogClass
+_mock_gui_module.follow_save_as = lambda context, settings: None
 
 # Cover both resolution paths for the relative import
 sys.modules["pyscf_calculator.gui"] = _mock_gui_module

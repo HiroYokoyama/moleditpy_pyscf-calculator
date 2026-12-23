@@ -571,6 +571,19 @@ class TestRunCalculationEdgeCases(_BaseTabTest):
         self.tab.log.assert_called_once()
         self._mb.warning.assert_called_once()
 
+    def test_unusable_conv_tolerance_does_not_start(self):
+        for text in ("10^-10", "1,0e-10", "", "inf", "nan", "0", "-1"):
+            with self.subTest(text=text):
+                self._wire_common(out_dir=os.path.abspath("out"))
+                self.tab.edit_conv.text.return_value = text
+                self._mb.warning.reset_mock()
+                worker_cls = _calc_tab_mod.PySCFWorker = MagicMock()
+                with patch.object(_calc_tab_mod.os, "makedirs") as makedirs:
+                    self.tab.run_calculation()
+                worker_cls.assert_not_called()
+                makedirs.assert_not_called()
+                self._mb.warning.assert_called_once()
+
     def test_relative_path_unsaved_project_reply_no_falls_back_home(self):
         self._wire_common(out_dir="results")
         self._mb.question.return_value = self._mb.StandardButton.No

@@ -13,7 +13,7 @@ PLUGIN_OPTIONAL_DEPENDENCIES = ["pyscf-dispersion", "pyberny"]
 PLUGIN_SUPPORTED_MOLEDITPY_VERSION = ">=5.0.0, <6.0.0"
 PLUGIN_SUPPORTED_OS = ["macOS", "Linux", "WSL"]  # pyscf has no native Windows support
 
-from .gui import PySCFDialog
+from .gui import PySCFDialog, follow_save_as
 
 # Global settings state (persisted in project file)
 PLUGIN_SETTINGS = {}
@@ -23,6 +23,15 @@ def initialize(context):
     """
     Initialize the PySCF plugin.
     """
+    # The host runs this again on "Reload plugins", with a new module. It keeps
+    # the registered windows, so the settings stay there, also for an open dialog.
+    global PLUGIN_SETTINGS
+    kept = context.get_window("settings")
+    if not isinstance(kept, dict):
+        kept = getattr(context.get_window("dialog"), "settings", None)
+    if isinstance(kept, dict):
+        PLUGIN_SETTINGS = kept
+    context.register_window("settings", PLUGIN_SETTINGS)
 
     # --- Persistence Logic ---
     def save_project_state():
@@ -34,6 +43,7 @@ def initialize(context):
                 dlg.update_internal_state()
             except RuntimeError:  # the dialog's widgets are already gone
                 pass
+        follow_save_as(context, PLUGIN_SETTINGS)
         return PLUGIN_SETTINGS
 
     def load_project_state(data):

@@ -102,6 +102,7 @@ class TestInitModule(unittest.TestCase):
         # Capture the show_dialog callback registered with add_menu_action
         _, show_dialog = self.context.add_menu_action.call_args[0]
 
+        self.context.register_window.reset_mock()  # the settings
         # First call: no existing window → must create and register one
         self.context.get_window.return_value = None
         show_dialog()
@@ -113,6 +114,7 @@ class TestInitModule(unittest.TestCase):
         init_mod.initialize(self.context)
         _, show_dialog = self.context.add_menu_action.call_args[0]
 
+        self.context.register_window.reset_mock()  # the settings
         existing = MagicMock()
         existing.isVisible.return_value = True
         self.context.get_window.return_value = existing
