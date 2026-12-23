@@ -4,7 +4,7 @@ tests/test_worker_tddft_coverage.py
 Coverage for PySCFWorker.run() "TDDFT" job type (worker.py ~888-1030):
   - RKS/UKS dispatch -> tdscf.TDDFT; RHF/UHF -> tdscf.TDHF
   - Excitation energy / wavelength / oscillator strength extraction
-  - oscillator_strength() raising -> fallback to zeros
+  - oscillator_strength() raising -> None (n/a), with a warning
   - Text + JSON result persistence (success and save-failure warnings)
   - SCF-not-converged warning path
 """
@@ -248,11 +248,17 @@ class TestTddftResults(unittest.TestCase):
         all_logs = " ".join(str(c) for c in w.log_signal.emit.call_args_list)
         self.assertIn("not all excited states converged", all_logs)
 
-    def test_oscillator_strength_exception_falls_back_to_zero(self):
+    def test_oscillator_strength_exception_is_reported_not_zero(self):
+        # 0.0 would read as a dark state
         td = _make_td_obj([-0.9, -0.8], osc_raises=True)
-        _w, results, _out_dir, _ = _run(_base_config(), FakeMF(e_tot=-1.0), td)
+        w, results, out_dir, _ = _run(_base_config(), FakeMF(e_tot=-1.0), td)
+        self.assertEqual(len(results["tddft_data"]), 2)
         for item in results["tddft_data"]:
-            self.assertEqual(item["oscillator_strength"], 0.0)
+            self.assertIsNone(item["oscillator_strength"])
+        logs = " ".join(str(c) for c in w.log_signal.emit.call_args_list)
+        self.assertIn("oscillator strengths could not be computed", logs)
+        with open(os.path.join(out_dir, "tddft_results.txt"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read().count("n/a"), 2)
 
     def test_near_zero_excitation_has_no_wavelength(self):
         # e_ground == e_exc_tot -> exc_ev ~ 0 -> no wavelength, and a warning
@@ -270,10 +276,27 @@ class TestTddftResults(unittest.TestCase):
         _w, results, out_dir, _ = _run(_base_config(), FakeMF(e_tot=-1.0), td)
         rows = results["tddft_data"]
         self.assertIsNone(rows[0]["wavelength_nm"])
-        self.assertGreater(rows[1]["wavelength_nm"], 0)
+        # 0.1 Eh = 2.72114 eV; hc = 1239.84198 eV nm
+        self.assertAlmostEqual(rows[1]["wavelength_nm"], 455.6335, places=3)
         with open(os.path.join(out_dir, "tddft_results.txt"), encoding="utf-8") as fh:
             text = fh.read()
         self.assertIn("n/a", text)
+        self.assertIn("455.63", text)
+
+    def test_spin_of_the_states_is_only_claimed_for_a_closed_shell(self):
+        for method, spin, multiplicity, note in (
+            ("RHF", 1, 1, "All states are singlets"),
+            ("UHF", 1, None, "NOT determined"),
+            ("UHF", 2, None, "NOT determined"),
+        ):
+            td = _make_td_obj([-0.9], oscs=[0.1])
+            config = {**_base_config(), "method": method, "spin": spin}
+            w, results, out_dir, _ = _run(config, FakeMF(e_tot=-1.0), td)
+            self.assertEqual(results["tddft_data"][0]["multiplicity"], multiplicity)
+            logs = " ".join(str(c) for c in w.log_signal.emit.call_args_list)
+            self.assertIn(note, logs)
+            with open(os.path.join(out_dir, "tddft_results.txt"), encoding="utf-8") as fh:
+                self.assertIn(note, fh.read())
 
     def test_text_and_json_files_written(self):
         td = _make_td_obj([-0.9], oscs=[0.1])

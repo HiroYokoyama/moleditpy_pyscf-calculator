@@ -202,6 +202,16 @@ def _read_structure(xyz_content):
     return mol_from_xyz_block(xyz_content)
 
 
+def has_atoms_of_xyz(mol, xyz_content):
+    """True when mol has the elements of xyz_content in the same order."""
+    other = mol_from_xyz_block(xyz_content)
+    if mol is None or other is None:
+        return False
+    return [a.GetAtomicNum() for a in mol.GetAtoms()] == [
+        a.GetAtomicNum() for a in other.GetAtoms()
+    ]
+
+
 def update_molecule_from_xyz(context, xyz_content, mark_modified=True):
     """
     Update the current molecule in context with new coordinates from XYZ content.

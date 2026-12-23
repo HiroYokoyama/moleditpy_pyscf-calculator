@@ -203,6 +203,50 @@ def xyz_atoms(xyz):
     return "\n".join(lines)
 
 
+def frame_coords(frame):
+    """(N, 3) Angstrom coordinates of an XYZ block."""
+    import numpy as np
+
+    rows = [line.split() for line in frame.strip().splitlines()[2:]]
+    return np.array([[float(v) for v in r[1:4]] for r in rows])
+
+
+def measure(coords, atoms):
+    """Distance (Angstrom), angle or dihedral (degrees) of 2, 3 or 4 atoms,
+    measured without the plugin or RDKit."""
+    import numpy as np
+
+    p = np.asarray(coords)[list(atoms)]
+    if len(p) == 2:
+        return float(np.linalg.norm(p[1] - p[0]))
+    if len(p) == 3:
+        u, v = p[0] - p[1], p[2] - p[1]
+        return float(np.degrees(np.arctan2(np.linalg.norm(np.cross(u, v)), u @ v)))
+    b0, b1, b2 = p[0] - p[1], p[2] - p[1], p[3] - p[2]
+    axis = b1 / np.linalg.norm(b1)
+    v, w = b0 - (b0 @ axis) * axis, b2 - (b2 @ axis) * axis
+    return float(np.degrees(np.arctan2(np.cross(axis, v) @ w, v @ w)))
+
+
+def check_scan_geometry(res, params, abs_tol):
+    """Every frame has the scanned coordinate where the scan was asked to put
+    it (the reported value alone is only the target echoed back)."""
+    targets = [
+        params["start"] + i * (params["end"] - params["start"]) / (params["steps"] - 1)
+        for i in range(params["steps"])
+    ]
+    frames = res.results["scan_trajectory"]
+    points = res.results["scan_results"]
+    assert len(frames) == len(points) == len(targets)
+    for frame, point, target in zip(frames, points, targets):
+        measured = measure(frame_coords(frame), params["atoms"])
+        off = measured - target
+        if len(params["atoms"]) == 4:
+            off = (off + 180.0) % 360.0 - 180.0
+        assert abs(off) < abs_tol, (measured, target)
+        assert point["value"] == pytest.approx(target, abs=abs_tol)
+
+
 def read_cube(path):
     """(values[nx,ny,nz], voxel_volume_bohr3) of a Gaussian cube file."""
     import numpy as np

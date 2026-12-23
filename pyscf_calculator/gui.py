@@ -70,12 +70,25 @@ _GETTERS = {
     "float": lambda w: w.value(),
     "bool": lambda w: w.isChecked(),
 }
+
+
+def _as_bool(value):
+    """A stored on/off setting; a hand-edited "false" must not read as True."""
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("true", "false"):
+            return text == "true"
+    elif isinstance(value, (bool, int)):
+        return bool(value)
+    raise ValueError(f"not true or false: {value!r}")
+
+
 _SETTERS = {
     "combo": lambda w, v: w.setCurrentText(str(v)),
     "line": lambda w, v: w.setText(str(v)),
     "int": lambda w, v: w.setValue(int(v)),
     "float": lambda w, v: w.setValue(float(v)),
-    "bool": lambda w, v: w.setChecked(bool(v)),
+    "bool": lambda w, v: w.setChecked(_as_bool(v)),
 }
 
 
@@ -94,8 +107,8 @@ def _same_value(kind, wanted, got):
         if kind == "float":
             return abs(float(wanted) - float(got)) <= 1e-9 * max(1.0, abs(float(wanted)))
         if kind == "bool":
-            return bool(wanted) == bool(got)
-    except (TypeError, ValueError):
+            return _as_bool(wanted) == bool(got)
+    except (TypeError, ValueError, OverflowError):
         return False
     return str(wanted) == str(got)
 
@@ -116,7 +129,7 @@ def _write_fields(calc_tab, values):
         widget = getattr(calc_tab, attr)
         try:
             _SETTERS[kind](widget, values[key])
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             logger.warning("ignoring stored %s=%r: %s", key, values[key], exc)
         try:
             shown = _GETTERS[kind](widget)
@@ -148,6 +161,9 @@ class PySCFDialog(QDialog):
         self.context = context
         self.settings = settings if settings is not None else {}
         self.closing = False
+        # True while self.settings holds an opened project's settings that the
+        # controls do not show yet; nothing may be written into it until then.
+        self.settings_pending = False
         self.struct_source = "Current Editor"
         self.calc_history = []
 
@@ -225,6 +241,9 @@ class PySCFDialog(QDialog):
     def on_results(self, result_data):
         if self.closing or getattr(getattr(getattr(self, "calc_tab", None), "worker", None), "_stop_requested", False) is True:
             return
+        if getattr(self, "settings_pending", False) is True:
+            self.log("Result not loaded: another project was opened during the calculation.")
+            return
         # Called by CalcTab worker
 
         self.log("Processing results...")
@@ -251,8 +270,10 @@ class PySCFDialog(QDialog):
         QMessageBox.critical(self, "Error", err_msg)
 
     def _safe_stop_worker(self, worker):
-        if worker and worker.isRunning():
+        if worker:
+            # Also for one that has just ended: its queued result is stale now.
             worker._stop_requested = True
+        if worker and worker.isRunning():
             if getattr(worker, "_stream", None):
                 worker._stream.close()  # only sets a flag
 
@@ -270,8 +291,40 @@ class PySCFDialog(QDialog):
                     with contextlib.suppress(TypeError, RuntimeError):
                         sig.disconnect()
 
+    def _keep_settings_on_close(self):
+        """Keep the controls' values for the next time the dialog is opened.
+
+        Not charge and spin: once stored they stop the next dialog from
+        detecting those of the molecule then in the editor."""
+        if (
+            getattr(self, "settings_pending", False) is True
+            or getattr(self, "calc_tab", None) is None
+        ):
+            return
+        keys = [f[0] for f in _FIELDS if f[0] not in _NOT_IN_DEFAULTS]
+        self.settings.update(_read_fields(self.calc_tab, keys))
+        self.settings["auto_method_from"] = self.calc_tab.auto_method_from
+        self.settings["out_dir"] = self.calc_tab.out_dir_edit.text()
+        self.settings["scan_params"] = getattr(self.calc_tab, "scan_params", None)
+
+    def _has_running_worker(self):
+        workers = [
+            getattr(getattr(self, "calc_tab", None), "worker", None),
+            getattr(getattr(self, "vis_tab", None), "load_worker", None),
+            getattr(getattr(self, "vis_tab", None), "prop_worker", None),
+        ]
+        return any(w is not None and w.isRunning() for w in workers)
+
+    def reject(self):
+        """Esc hides the dialog without a closeEvent. Not while it waits for
+        a worker to exit: a hidden dialog's close() would not wait any more."""
+        if self.closing and self._has_running_worker():
+            return
+        super().reject()
 
     def closeEvent(self, event):
+        if not self.closing:
+            self._keep_settings_on_close()
         self.closing = True
 
         # Stop CalcTab Worker
@@ -283,12 +336,7 @@ class PySCFDialog(QDialog):
             self._safe_stop_worker(self.vis_tab.load_worker)
             self._safe_stop_worker(self.vis_tab.prop_worker)
 
-        workers = [
-            getattr(getattr(self, "calc_tab", None), "worker", None),
-            getattr(getattr(self, "vis_tab", None), "load_worker", None),
-            getattr(getattr(self, "vis_tab", None), "prop_worker", None),
-        ]
-        if any(w is not None and w.isRunning() for w in workers):
+        if self._has_running_worker():
             event.ignore()
             # Retain the dialog and its workers until native calls return.
             QTimer.singleShot(100, self.close)
@@ -307,9 +355,14 @@ class PySCFDialog(QDialog):
 
     def on_document_reset(self):
         """Callback to reset plugin state when the document is reset (File -> New)."""
+        self.settings_pending = False
         # Abort workers
         if getattr(self, "calc_tab", None) is not None:
             self.calc_tab.stop_calculation()
+            if self.calc_tab.worker is not None:
+                # Also for one that has just ended: its queued result belongs
+                # to the discarded document.
+                self.calc_tab.worker._stop_requested = True
 
             # Clear any Scan configuration from the discarded document —
             # atom indices in scan_params refer to the old molecule and
@@ -401,13 +454,17 @@ class PySCFDialog(QDialog):
         if os.path.exists(json_path):
             try:
                 with open(json_path, "r", encoding="utf-8") as f:
-                    defaults.update(json.load(f))
-            except (OSError, ValueError) as _e:
+                    user_defaults = json.load(f)
+                if not isinstance(user_defaults, dict):
+                    raise TypeError(f"{json_path} is not a JSON object")
+                defaults.update(user_defaults)
+            except (OSError, ValueError, TypeError) as _e:
                 logger.warning("user defaults not readable: %s", _e)
 
         if getattr(self, "calc_tab", None) is None:
             return
         bad = _write_fields(self.calc_tab, defaults)
+        self.calc_tab.auto_method_from = None
         if bad:
             self.log(_mismatch_message(bad, "default"))
         self.calc_tab.out_dir_edit.setText(str(defaults["root_path"]))
@@ -417,6 +474,34 @@ class PySCFDialog(QDialog):
                 self.calc_tab, "btn_scan_config"
             ):
                 self.calc_tab.btn_scan_config.show()
+
+    def on_project_loaded(self):
+        """self.settings now holds an opened project's settings: show them.
+
+        Not at once: the host sets the project path (the base of a relative
+        history) only after the load handlers, and a calculation of the
+        previous project may still be exiting."""
+        self.settings_pending = True
+        if self.closing or not self.isVisible():
+            return  # applied when shown again, or by the next dialog
+        if getattr(getattr(self, "calc_tab", None), "worker", None) is not None:
+            self.log(
+                "Project loaded while a calculation is still exiting; its "
+                "settings are applied when the calculation has stopped."
+            )
+            return
+        QTimer.singleShot(0, self.apply_pending_settings)
+
+    def apply_pending_settings(self):
+        if (
+            not self.settings_pending
+            or self.closing
+            or not self.isVisible()
+            or getattr(getattr(self, "calc_tab", None), "worker", None) is not None
+        ):
+            return
+        self.settings_pending = False
+        self.load_settings()
 
     def load_settings(self):
         # Clear any visualization state from a previously open project so an
@@ -428,6 +513,7 @@ class PySCFDialog(QDialog):
         s = self.settings
         if getattr(self, "calc_tab", None) is not None:
             bad = _write_fields(self.calc_tab, s)
+            self.calc_tab.auto_method_from = s.get("auto_method_from")
             if bad:
                 self.log(_mismatch_message(bad, "saved"))
             if "out_dir" in s:
@@ -475,17 +561,25 @@ class PySCFDialog(QDialog):
             if os.path.exists(last_path) and os.path.isdir(last_path):
                 self.log(f"Auto-loading latest result: {last_path}")
                 if getattr(self, "vis_tab", None) is not None:
-                    QTimer.singleShot(
-                        200,
-                        lambda: self.vis_tab.load_result_folder(
-                            last_path, update_structure=False
-                        ),
-                    )
+                    QTimer.singleShot(200, lambda: self._auto_load(last_path))
+
+    def _auto_load(self, path):
+        """Load the opened project's latest result, once the result load or
+        cube generation of the previous project has exited."""
+        if self.closing or self.calc_history[-1:] != [path]:
+            return  # closed, or another project was opened meanwhile
+        if self.vis_tab.load_worker is not None or self.vis_tab.prop_worker is not None:
+            QTimer.singleShot(200, lambda: self._auto_load(path))
+            return
+        self.vis_tab.load_result_folder(path, update_structure=False)
 
     def update_internal_state(self):
         # Syncs UI to self.settings for saving project
+        if getattr(self, "settings_pending", False) is True:
+            return  # the controls still show the previous project
         if getattr(self, "calc_tab", None) is not None:
             self.settings.update(_read_fields(self.calc_tab))
+            self.settings["auto_method_from"] = self.calc_tab.auto_method_from
             self.settings["out_dir"] = self.calc_tab.out_dir_edit.text()
             self.settings["scan_params"] = getattr(self.calc_tab, "scan_params", None)
 

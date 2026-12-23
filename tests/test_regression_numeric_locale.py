@@ -1,65 +1,59 @@
-"""XYZ coordinates must survive a comma-decimal numeric locale.
+"""XYZ numbers are parsed in Python, never by RDKit.
 
-RDKit's Chem.MolFromXYZBlock parses numbers through the C runtime locale and,
-under e.g. de_DE, truncates every coordinate to its integer part
-(HiroYokoyama/python_molecular_editor#185). utils.mol_from_xyz_block parses the
-numbers in Python instead. Other test modules replace rdkit in sys.modules with
-mocks, so the real-RDKit check runs in a fresh interpreter.
+RDKit's Chem.MolFromXYZBlock parses numbers through the C runtime locale and
+drops the fractional part under a comma-decimal one
+(HiroYokoyama/python_molecular_editor#185). This suite has no RDKit, so what is
+checked here is that the text never reaches an RDKit parser and that the full
+values are handed over; tests_real/test_real_numeric_locale.py runs the real
+RDKit under a comma-decimal locale.
 """
 
-import os
-import subprocess
 import sys
-import textwrap
+from types import SimpleNamespace
 
 import pytest
+from audit_helpers import load_module
 
-UTILS = os.path.normpath(
-    os.path.join(os.path.dirname(__file__), "..", "pyscf_calculator", "utils.py")
-)
-
-SCRIPT = textwrap.dedent(
-    """
-    import importlib.util, locale, sys
-    try:
-        from rdkit import Chem
-    except ImportError:
-        sys.exit(77)
-
-    spec = importlib.util.spec_from_file_location("utils_under_test", sys.argv[1])
-    utils = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(utils)
-
-    for name in ("de_DE.UTF-8", "de_DE.utf8", "de_DE", "de-DE", "German"):
-        try:
-            locale.setlocale(locale.LC_NUMERIC, name)
-        except locale.Error:
-            continue
-        if locale.localeconv()["decimal_point"] == ",":
-            break
-
-    atoms = "O 0.0000 0.0000 0.1173\\nH 0.0000 0.7572 -0.4692\\nH 0.0000 -0.7572 -0.4692"
-    for text in ("3\\nwater\\n" + atoms, atoms):
-        mol = utils.mol_from_xyz_block(text)
-        assert mol is not None and mol.GetNumAtoms() == 3
-        y = mol.GetConformer().GetAtomPosition(1).y
-        assert abs(y - 0.7572) < 1e-9, y
-    assert utils.mol_from_xyz_block("3\\nbad\\nO 0 0") is None
-    assert utils.mol_from_xyz_block("Xx 0 0 0") is None
-    print("ok")
-    """
-)
+ATOMS = "O 0.0000 0.0000 0.1173\nH 0.0000 0.7572 -0.4692\nH 0.5000 -0.7572 -0.4692"
 
 
-def test_mol_from_xyz_block_keeps_fractional_coordinates_under_comma_locale():
-    proc = subprocess.run(
-        [sys.executable, "-I", "-c", SCRIPT, UTILS],
-        capture_output=True,
-        check=False,
-        text=True,
-        timeout=120,
+@pytest.mark.parametrize("text", ["3\nwater\n" + ATOMS, ATOMS])
+def test_xyz_numbers_are_not_parsed_by_rdkit(text, monkeypatch):
+    utils = load_module(monkeypatch, "utils")
+    placed = {}
+
+    class Conformer:
+        def __init__(self, n):
+            assert n == 3
+
+        def SetAtomPosition(self, idx, point):
+            placed[idx] = point
+
+    class RWMol:
+        def __init__(self):
+            self.symbols = []
+
+        def AddAtom(self, symbol):
+            self.symbols.append(symbol)
+            return len(self.symbols) - 1
+
+        def AddConformer(self, conf, assignId):
+            pass
+
+        def GetMol(self):
+            return self
+
+    # Anything else asked of Chem (MolFromXYZBlock, ...) raises AttributeError.
+    monkeypatch.setattr(
+        utils,
+        "Chem",
+        SimpleNamespace(Atom=lambda s: s, RWMol=RWMol, Conformer=Conformer),
     )
-    if proc.returncode == 77:
-        pytest.skip("rdkit is not installed")
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert proc.stdout.strip() == "ok"
+    sys.modules["rdkit.Geometry"].Point3D = lambda x, y, z: (x, y, z)
+    mol = utils.mol_from_xyz_block(text)
+    assert mol.symbols == ["O", "H", "H"]
+    assert placed == {
+        0: (0.0, 0.0, 0.1173),
+        1: (0.0, 0.7572, -0.4692),
+        2: (0.5, -0.7572, -0.4692),
+    }

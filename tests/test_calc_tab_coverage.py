@@ -188,7 +188,7 @@ class TestSetupUI(unittest.TestCase):
         with patch.object(_calc_tab_mod.QTimer, "singleShot") as mock_single_shot:
             tab = CalcTab(parent, context, {})
         mock_single_shot.assert_called_once()
-        self.assertEqual(mock_single_shot.call_args[0][1], tab.auto_detect_charge_spin)
+        self.assertEqual(mock_single_shot.call_args[0][1], tab._auto_detect_on_open)
 
 
 class _BaseTabTest(unittest.TestCase):
@@ -572,11 +572,6 @@ class TestRunCalculationEdgeCases(_BaseTabTest):
         self._mb.warning.assert_called_once()
 
     def test_relative_path_unsaved_project_reply_no_falls_back_home(self):
-        # Note: test_calc_tab.py's helper permanently monkeypatches the real
-        # os.path.isabs() to always return True (it assigns
-        # `_calc_tab_mod.os.path = os.path` then rebinds `.isabs` on that
-        # shared object). Force the correct relative-path behavior here
-        # regardless of prior test-order pollution.
         self._wire_common(out_dir="results")
         self._mb.question.return_value = self._mb.StandardButton.No
         mw = MagicMock()
@@ -584,22 +579,32 @@ class TestRunCalculationEdgeCases(_BaseTabTest):
         self.tab.context.get_main_window.return_value = mw
         _calc_tab_mod.PySCFWorker = None  # short-circuit before start()
 
-        with patch.object(_calc_tab_mod.os.path, "isabs", return_value=False):
+        with patch.object(_calc_tab_mod.os, "makedirs") as makedirs:
             self.tab.run_calculation()
         self._mb.question.assert_called_once()
+        home = os.path.abspath(os.path.expanduser("~"))
+        makedirs.assert_called_once_with(os.path.join(home, "results"), exist_ok=True)
 
     def test_relative_path_unsaved_project_reply_yes_saves_project(self):
         self._wire_common(out_dir="results")
         self._mb.question.return_value = self._mb.StandardButton.Yes
         mw = MagicMock()
-        mw.init_manager = None
-        mw.io_manager.save_project = MagicMock()
+        mw.init_manager.current_file_path = None
+        saved = os.path.abspath(os.path.join("proj", "file.pmeprj"))
+
+        def _save():
+            mw.init_manager.current_file_path = saved
+
+        mw.io_manager.save_project = MagicMock(side_effect=_save)
         self.tab.context.get_main_window.return_value = mw
         _calc_tab_mod.PySCFWorker = None
 
-        with patch.object(_calc_tab_mod.os.path, "isabs", return_value=False):
+        with patch.object(_calc_tab_mod.os, "makedirs") as makedirs:
             self.tab.run_calculation()
         mw.io_manager.save_project.assert_called_once()
+        makedirs.assert_called_once_with(
+            os.path.join(os.path.dirname(saved), "results"), exist_ok=True
+        )
 
     def test_relative_path_with_saved_project_uses_base_dir(self):
         self._wire_common(out_dir="results")
@@ -608,9 +613,12 @@ class TestRunCalculationEdgeCases(_BaseTabTest):
         self.tab.context.get_main_window.return_value = mw
         _calc_tab_mod.PySCFWorker = None
 
-        with patch.object(_calc_tab_mod.os.path, "isabs", return_value=False):
+        with patch.object(_calc_tab_mod.os, "makedirs") as makedirs:
             self.tab.run_calculation()
         self._mb.question.assert_not_called()
+        makedirs.assert_called_once_with(
+            os.path.abspath(os.path.join("proj", "results")), exist_ok=True
+        )
 
     def test_scan_job_not_configured_reply_no_returns(self):
         self._wire_common(job="Rigid Surface Scan", out_dir=os.path.abspath("out"))
@@ -645,7 +653,8 @@ class TestRunCalculationEdgeCases(_BaseTabTest):
         _calc_tab_mod.PySCFWorker = mock_worker_cls
         _calc_tab_mod.rdkit_to_xyz = lambda m: "H 0 0 0"
 
-        self.tab.run_calculation()
+        with patch.object(_calc_tab_mod.os, "makedirs"):
+            self.tab.run_calculation()
         mock_worker_cls.assert_called_once()
 
     def test_makedirs_exception_logs_and_returns(self):

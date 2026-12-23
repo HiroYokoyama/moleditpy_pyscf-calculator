@@ -105,6 +105,8 @@ _vis_tab_mod = _load_module_direct(
     os.path.join("pyscf_calculator", "vis_tab.py"),
     "pyscf_calculator_vis_tab_coverage_under_test",
 )
+_vis_tab_mod.cube_geometry_note = lambda coords, mol: None
+_vis_tab_mod.tddft_spin_note = lambda rows, reference=None: "spin note"
 # The real (pure-Python) trajectory reader; vis_tab's relative import of it
 # fails when the module is loaded outside its package.
 _real_utils = _load_module_direct(
@@ -315,15 +317,7 @@ class _FakeLayout:
 
 class _FakeStaticDialogs:
     """Stand-in for QMessageBox/QFileDialog/QColorDialog static-method-style
-    classes. Deliberately NOT a bare MagicMock() instance: some other test
-    file (test_scan_results.py) does `sr_mod.QMessageBox.information =
-    MagicMock()` where its QMessageBox is literally the `unittest.mock.
-    MagicMock` *class* -- that sets a process-wide class attribute on the
-    real stdlib MagicMock class, so a fresh MagicMock() instance's
-    `.information` (found via class-attribute fallback before `__getattr__`
-    ever fires) silently returns that same globally-shared, cross-test-
-    polluted mock. Explicit instance attributes here sidestep that
-    entirely."""
+    classes."""
 
     def __init__(self, **kwargs):
         for name in (
@@ -403,6 +397,7 @@ def _make_vis_tab(**overrides):
     vt.freq_data = None
     vt.thermo_data = None
     vt.optimized_xyz = None
+    vt._geom_source = ""
     vt.prop_worker = None
     vt.load_worker = None
     vt.visualizer = MagicMock()
@@ -1144,6 +1139,7 @@ class TestAddCustomMo(unittest.TestCase):
 
     def test_digit_resolves_relative_display_label(self):
         vt = _make_vis_tab(mo_data={"occupations": [2, 2, 0, 0]})
+        _vis_tab_mod.PropertyWorker.orbital_index.return_value = 0
         vt.mo_input.text.return_value = "1"
         vt.add_custom_mo()
         item = vt.orb_list.item(0)
@@ -1250,7 +1246,13 @@ class TestShowThermoData(unittest.TestCase):
         vt = _make_vis_tab(
             thermo_data={"Cv_tot": [[1.0, "cal/mol-K"], [2.0, "cal/mol-K"]]}
         )
-        vt.show_thermo_data()  # should not raise; exercises recursive flatten_value
+        table = _FakeTableWidget()
+        with patch.object(_vis_tab_mod, "QTableWidget", return_value=table):
+            vt.show_thermo_data()
+        self.assertEqual(
+            [table.item(0, col).text() for col in range(3)],
+            ["Heat capacity Cv (Cv_tot)", "1.0, 2.0", "cal/mol-K"],
+        )
 
 
 class TestExportThermoCsv(unittest.TestCase):
@@ -1621,15 +1623,19 @@ class TestFinalizeLoad(unittest.TestCase):
 
     def test_tddft_data_opens_table(self):
         vt = _make_vis_tab()
+        rows = [{"state": 1, "excitation_energy_ev": 5.0}]
         fake_mod = types.ModuleType("pyscf_calculator.tddft_table")
         fake_mod.TddftTable = MagicMock(return_value=MagicMock())
         with (
             patch.dict(sys.modules, {"pyscf_calculator.tddft_table": fake_mod}),
             patch.object(_vis_tab_mod, "__package__", "pyscf_calculator"),
         ):
-            vt.finalize_load({"tddft_data": {"states": []}})
-        # Either succeeds (dlg shown) or fails gracefully (logged) -- both fine;
-        # just confirm no unhandled exception escaped.
+            vt.finalize_load({"tddft_data": rows})
+        fake_mod.TddftTable.assert_called_once_with(
+            vt.context.get_main_window.return_value, rows, note="spin note"
+        )
+        self.assertIs(vt.tddft_dlg, fake_mod.TddftTable.return_value)
+        vt.tddft_dlg.show.assert_called_once()
 
     def test_scan_results_opens_dialog_with_trajectory(self):
         _install_scan_readers()

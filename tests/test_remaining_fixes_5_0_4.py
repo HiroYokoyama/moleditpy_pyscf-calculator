@@ -47,6 +47,17 @@ def test_kabsch_align_undoes_a_rigid_motion(worker):
     np.testing.assert_allclose(worker.kabsch_align(moved, ref), ref, atol=1e-12)
 
 
+def test_kabsch_align_never_mirrors_a_molecule(worker):
+    """The best overlay of an enantiomer is a reflection: it must be refused."""
+    ref = np.array(
+        [[0.0, 0.0, 0.0], [1.1, 0.0, 0.1], [0.0, 1.7, 0.2], [0.1, -0.3, 2.3]]
+    )
+    mirror = ref * [1.0, 1.0, -1.0]
+    moved = worker.kabsch_align(mirror, ref)
+    handedness = [np.linalg.det(xyz[1:] - xyz[0]) for xyz in (mirror, moved)]
+    assert handedness[1] == pytest.approx(handedness[0])
+
+
 def test_ir_intensity_is_the_squared_dipole_derivative(worker):
     dip = np.zeros((2, 3, 3))
     dip[0] = np.eye(3) * 0.5
@@ -191,7 +202,8 @@ def test_negative_excitation_energy_has_no_wavelength(worker):
     )
     rows = w._tddft_rows(td, -1.0)
     assert rows[0]["wavelength_nm"] is None
-    assert rows[1]["wavelength_nm"] > 0
+    # 0.2 Eh = 5.44228 eV; hc = 1239.84198 eV nm
+    assert rows[1]["wavelength_nm"] == pytest.approx(227.8168, abs=1e-3)
     assert "ground state is unstable" in " ".join(str(c) for c in w._log.call_args_list)
 
 
@@ -287,7 +299,7 @@ def test_input_script_covers_optimization_and_frequencies(worker, tmp_path):
         isotope_masses={"1": 2.014},
         solvent="Water",
     )
-    assert "optimize(mf, transition=True)" in text
+    assert "optimize(mf, callback=last_step.update, transition=True)" in text
     assert "finite_diff.Hessian(mf.nuc_grad_method())" in text
     assert "temperature=310.0" in text and "pressure=200000.0" in text
     assert "thermo.dump_thermo(mol, td)" in text

@@ -22,6 +22,12 @@ def _freqs(res):
     return np.array(res.results["freq_data"]["freqs"])
 
 
+def _wavelengths_nm(excitations_au):
+    """hc / E from the SI constants."""
+    joule = np.asarray(excitations_au) * nist.HARTREE2J
+    return nist.PLANCK * nist.LIGHT_SPEED_SI / joule * 1e9
+
+
 def test_analytic_frequencies_match_direct_pyscf(run_job):
     res = run_job(XYZ_H2O, job_type="Frequency")
     got = _freqs(res)
@@ -104,6 +110,41 @@ def test_tddft_matches_direct_pyscf(run_job):
     assert np.allclose(ev, td.e * nist.HARTREE2EV, atol=1e-4)
     osc = [r["oscillator_strength"] for r in rows]
     assert np.allclose(osc, td.oscillator_strength(), atol=1e-4)
+    nm = [r["wavelength_nm"] for r in rows]
+    assert np.allclose(nm, _wavelengths_nm(td.e), rtol=1e-5)
+
+
+def test_open_shell_tddft_matches_direct_pyscf(run_job):
+    """UKS reference: the water cation, whose ground state is not degenerate."""
+    res = run_job(
+        XYZ_H2O,
+        job_type="TDDFT",
+        method="UKS",
+        functional="pbe",
+        charge=1,
+        spin=2,
+        nstates=4,
+    )
+    assert not res.errors, res.errors
+    rows = res.results["tddft_data"]
+
+    mol = gto.M(
+        atom=xyz_atoms(XYZ_H2O), basis="sto-3g", charge=1, spin=1, verbose=0
+    )
+    mf = mol.UKS(xc="pbe")
+    mf.conv_tol = 1e-10
+    mf.run()
+    td = tdscf.TDDFT(mf)
+    td.nstates = 4
+    td.kernel()
+    assert len(rows) == len(td.e) == 4
+    ev = [r["excitation_energy_ev"] for r in rows]
+    assert np.allclose(ev, td.e * nist.HARTREE2EV, atol=1e-4)
+    osc = [r["oscillator_strength"] for r in rows]
+    assert max(osc) > 1e-3  # not a comparison of zeros
+    assert np.allclose(osc, td.oscillator_strength(), atol=1e-4)
+    nm = [r["wavelength_nm"] for r in rows]
+    assert np.allclose(nm, _wavelengths_nm(td.e), rtol=1e-4)
 
 
 def test_solvated_tddft_runs(run_job):

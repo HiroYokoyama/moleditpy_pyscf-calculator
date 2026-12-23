@@ -16,6 +16,7 @@ duplicated).
 
 import importlib.util
 import os
+import re
 import sys
 import types
 import unittest
@@ -157,6 +158,7 @@ def _install_stubs():
     sys.modules["rdkit"] = MagicMock()
     sys.modules["rdkit.Chem"] = MagicMock()
     sys.modules["rdkit.Chem.rdGeometry"] = MagicMock()
+    sys.modules["rdkit.Geometry"] = MagicMock()
 
     sys.modules["matplotlib"] = MagicMock()
     sys.modules["matplotlib.backends.backend_qtagg"] = MagicMock()
@@ -439,7 +441,7 @@ class TestHighlightPoint(unittest.TestCase):
         dlg.unit_combo.currentText.return_value = "kcal/mol"
         dlg.highlight_point(0)
         args, _kwargs = dlg.canvas.axes.plot.call_args
-        self.assertAlmostEqual(args[1], -1.0 * sr_mod._HARTREE_TO_KCALMOL)
+        self.assertAlmostEqual(args[1], -627.509, places=3)
 
     def test_no_unit_combo_defaults_hartree(self):
         dlg = self._make_dlg()
@@ -610,7 +612,13 @@ class TestOnHover(unittest.TestCase):
         dlg.unit_combo.currentText.return_value = "kcal/mol"
         dlg.chk_relative.isChecked.return_value = False
 
-        dlg.on_hover(event)  # must not raise
+        dlg.on_hover(event)
+        shown = re.fullmatch(
+            r"X: 1\.000000\nY: (-\d+\.\d{8}) kcal/mol",
+            dlg.annot.set_text.call_args[0][0],
+        )
+        self.assertIsNotNone(shown)
+        self.assertAlmostEqual(float(shown[1]), -627.509, places=3)
 
     def test_hover_outside_axes_hides_visible_tooltip(self):
         dlg = self._make_dlg()
@@ -1126,6 +1134,17 @@ class TestSaveGif(unittest.TestCase):
             files.getSaveFileName.return_value = ("/out.gif", "")
             dlg.save_gif()
         return image, box, toggle
+
+    def test_the_fastest_gif_offered_has_a_delay_viewers_honour(self):
+        # below 20 ms a GIF plays at about 10 FPS
+        dlg = self._make_dlg(trajectory=["a"])
+        spin = MagicMock()
+        spin.value.side_effect = lambda: spin.setRange.call_args[0][1]
+        with patch.object(sr_mod, "QSpinBox", return_value=spin):
+            image, box, _toggle = self._export(dlg)
+        box.information.assert_called_once()
+        saves = [c for c in image.mock_calls if c[0].endswith(".save")]
+        self.assertEqual([c.kwargs["duration"] for c in saves], [20])
 
     def test_a_canceled_export_is_not_reported_as_saved(self):
         dlg = self._make_dlg(trajectory=["a", "b", "c"])

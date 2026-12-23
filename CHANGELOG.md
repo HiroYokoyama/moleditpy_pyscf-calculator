@@ -8,6 +8,37 @@ Bugs that produced wrong results without any visible error are marked
 of them looked plausible on screen, so files and figures made with an affected
 version are worth checking.
 
+## 5.1.4 — 2026-12-23
+
+From a multi-agent review of the whole plugin.
+
+- **Wrong results, up to 5.1.3: a linear molecule that was not exactly straight was analysed as a non-linear one.** PySCF accepts a rotor as linear only within about 1e-5 Bohr, which an optimized or drawn structure often misses. One bending vibration was missing, and ZPE, entropy, H and G were wrong (N₂O after an optimization: G by 1.6 kcal/mol), while the log said "consistent with a minimum". Frequency results of linear molecules that list 3N−6 modes instead of 3N−5 are worth redoing.
+- **Wrong results, up to 5.1.3 (with PySCF versions that take an optical dielectric constant, such as 2.15): solvated TDDFT/TDHF used water's optical dielectric constant for every solvent.** Excitation energies were off by up to about 40 meV in toluene and 30 meV in chloroform (formaldehyde, B3LYP/6-31G); water and methanol were practically right.
+- **Wrong results, up to 5.1.3: after an optimization, the final SCF could converge to another electronic state than the one optimized,** so that energy, orbitals and frequencies did not belong to the geometry (singlet O₂ with UHF: 0.05 Eh apart). It now continues from the optimizer's last density and warns if it still ends elsewhere. Closed-shell molecules were not affected in our checks.
+- **Wrong results, up to 5.1.3: with point-group symmetry on and the numerical Hessian, the bending vibrations of an exactly linear molecule came out near zero or imaginary** (HCN: 11 instead of 952 cm⁻¹), with ZPE and G to match. Finite differences now run without symmetry. Solvated frequencies need the numerical Hessian, so they were exposed too.
+- **Crash, up to 5.1.3: pressing Esc in the dialog during a calculation and opening it again from the menu could abort the whole application,** or lose the result and the log. The running dialog is now shown again.
+- A stopped, failed or unconverged optimization is no longer put into the editor as "optimized" when its folder is loaded. Every job folder now has a `job_status.json`; folders without one load as before.
+- Opening a project while a calculation ran, and then saving it, replaced its PySCF settings and result history with defaults. Its settings are now applied once the calculation has stopped.
+- Opening a project while a result was still loading or cubes were being generated showed a "Busy" warning and never loaded the project's own result. It is now loaded when the worker has finished.
+- With a relative output folder, opening a project resolved its result history against the wrong folder.
+- An optimization result no longer replaces the molecule in the editor when its atoms were changed during the run; "Load Optimized Structure" still offers it.
+- After an optimization or relaxed scan, the log messages of the host and of other plugins disappeared; geomeTRIC had replaced their logging handlers.
+- `pyscf_input.py`: scans follow the broken-symmetry solution as the plugin does (H₂ at 3 Å was 0.18 Eh too high), isotopologues such as HDO get their own symmetry number, linear molecules and the SCF after an optimization are treated as above, and a solvated analytic frequency job ends with a message instead of a traceback.
+- Restricted open shell: a typed HOMO, HOMO-n or orbital number now means the same orbital as in the list, the diagram and the cube names; SOMO and SOMO-n are accepted, and orbitals the result does not have are refused.
+- TDDFT oscillator strengths that could not be computed are shown as "n/a", not as 0. Missing IR intensities are now explained in the log.
+- Clicking a cube again redraws it after the frequency viewer or the editor removed its surface. Loading a scan folder closes the frequency viewer.
+- The dialog opens with a damaged `settings.json`, and a "false" in it no longer counts as true. Settings changed before closing the dialog are kept, except charge and multiplicity.
+- The Auto Detect that runs when the dialog opens no longer turns a UKS/UHF you chose into RKS/RHF for an even number of electrons, which silently ended a broken-symmetry setup. It only takes back a UKS/UHF that it set itself for a radical, and shows no "No molecule loaded" box when the molecule was removed right after opening. The Auto Detect button works as before.
+- **Misleading display, up to 5.1.3: TDDFT/TDHF tables did not say that the spin of the states is unknown with an open-shell reference** (UHF/UKS, ROHF/ROKS), where triplets appear among the singlets. The table, the log and `tddft_results.txt` now say so, or say that all states are singlets for a closed-shell reference.
+- **Crash, up to 5.1.3: quitting MoleditPy during a calculation could abort the process.** The calculation is now asked to stop, for up to 5 seconds; a step that takes longer ends with the application.
+- A surface drawn over a molecule that was moved, distorted or replaced since the calculation is reported in the log and the status bar.
+- The frequency viewer stops, with a note, when the molecule in the editor is replaced. It kept drawing the old one over it.
+- Orbital numbers and HOMO/LUMO labels that the result does not have are refused for RHF/RKS and UHF/UKS too, before a cube job starts.
+- A stopped or partial scan that is loaded again says that it is incomplete, in the log and the window title.
+- Pressing Esc in the scan viewer while it played hid the window, and the animation went on moving the molecule in the editor. Esc now closes it like the Close button.
+- GIF exports are limited to 50 FPS, the fastest that viewers play as asked. "Freq Scale" says that it does not scale the thermochemistry. The thermochemistry table shows a linear molecule's infinite rotational constant.
+- Messages written after Stop reach `pyscf.out`, and a late "finished" or error signal of a stopped job is ignored.
+
 ## 5.1.3 — 2026-12-22
 
 - Closing the frequency viewer while it records a GIF stops the export. It kept drawing into the editor, and an animation that was playing before the export started again after closing and kept moving the molecule.

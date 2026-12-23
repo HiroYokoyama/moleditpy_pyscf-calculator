@@ -174,13 +174,14 @@ def test_optimization_finish_loads_the_optimized_structure(
 
     d = _result_dir(tmp_path, "opt", "Geometry Optimization")
     loader[str(d / "pyscf.chk")] = _rhf_result()
-    edited = Chem.MolFromXYZBlock(XYZ_EDITED)
+    edited = Chem.MolFromXYZBlock(XYZ_RESULT.replace("0.757", "0.800"))
     context.current_molecule = edited
     tab = dialog.vis_tab
     tab.on_calculation_finished({"out_dir": str(d), "optimized_xyz": XYZ_RESULT})
     _settle(app, tab)
     assert context.current_molecule is not edited
-    assert context.current_molecule.GetNumAtoms() == 3
+    y = context.current_molecule.GetConformer().GetAtomPosition(1).y
+    assert abs(y - 0.757) < 1e-6
     assert tab.btn_load_geom.isEnabled()
     assert "optimized from" in tab.lbl_struct_source.text()
 
@@ -595,3 +596,71 @@ def test_multi_dataset_cube_reports_the_dataset_shown(
     tab.on_file_selected(item)
     assert any("dataset id 5 (1 of 2)" in line for line in logs), logs
     assert "pyscf_iso_p" in plotter.actors
+
+
+# ------------------------------------------------- 14. cube off the molecule
+def _xyz_mol(*coords):
+    from rdkit import Chem
+
+    body = "".join(f"O {x} {y} {z}\n" for x, y, z in coords)
+    return Chem.MolFromXYZBlock(f"{len(coords)}\nx\n{body}")
+
+
+@pytest.mark.parametrize(
+    "coords, expected",
+    [
+        ([(0, 0, 0.01)], None),  # rounding of the files
+        ([(0, 0, 1.0)], "out of place"),
+        ([(0, 0, 0), (0, 0, 1.2)], "another molecule"),
+        ([], None),
+    ],
+)
+@pytest.mark.parametrize("mapped", [False, True])
+def test_surface_off_the_molecule_is_reported(
+    dialog, context, tmp_path, plotter, coords, expected, mapped
+):
+    context.current_molecule = _xyz_mol(*coords) if coords else None
+    if mapped:
+        _, logs = _esp_tab(dialog, tmp_path)
+    else:
+        logs = []
+        dialog.vis_tab.log = logs.append
+        path = _write_cube(tmp_path / "density.cube", _density)
+        dialog.vis_tab.switch_to_standard_mode(str(path))
+    warnings = [line for line in logs if "this surface" in line]
+    assert len(warnings) == (1 if expected else 0)
+    if expected:
+        assert expected in warnings[0]
+        assert expected in context.show_status_message.call_args[0][0]
+
+
+def test_distorted_molecule_is_another_geometry(plugin):
+    note = plugin("worker").cube_geometry_note(
+        [(0, 0, 0), (0, 0, 1.2)], _xyz_mol((0, 0, 0), (0, 0, 1.5))
+    )
+    assert "another geometry" in note and "0.30" in note
+
+
+# ------------------------------------------------- 15. typed orbital numbers
+@pytest.mark.parametrize("scf_type", ["RHF", "UHF"])
+def test_typed_orbital_must_exist(dialog, plugin, monkeypatch, scf_type):
+    tab = dialog.vis_tab
+    asked = []
+    monkeypatch.setattr(
+        plugin("vis_tab").QMessageBox, "warning", lambda *a: asked.append(a[-1])
+    )
+    occ = [2.0, 2.0, 0.0, 0.0]
+    if scf_type == "UHF":
+        occ = [[1.0, 1.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0]]
+    tab.mo_data = {"energies": occ, "occupations": occ, "type": scf_type}
+    tab.orb_list.clear()
+    refused = ["0", "5", "0a", "5b", "HOMO-3", "LUMO+4", "HOMO+3"]
+    for text in refused:
+        tab.mo_input.setText(text)
+        tab.add_custom_mo()
+    assert len(asked) == len(refused) and tab.orb_list.count() == 0
+    good = ["1", "4", "4b", "1a", "HOMO-1", "LUMO"]
+    for text in good:
+        tab.mo_input.setText(text)
+        tab.add_custom_mo()
+    assert len(asked) == len(refused) and tab.orb_list.count() == len(good)

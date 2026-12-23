@@ -4,6 +4,7 @@ its cube, for the right spin, and no item names an orbital that does not
 exist (5.0.5)."""
 
 import importlib
+from pathlib import Path
 
 import pytest
 
@@ -98,3 +99,33 @@ def test_generated_orbitals_grey_out_their_items(
         (t, d) for t, d, enabled in _items(tab) if enabled and d in orbital_tasks
     ]
     assert still_enabled == []
+
+
+def test_typed_rohf_orbitals_give_the_cubes_the_list_names(
+    tab, run_job, load_result, run_properties
+):
+    """Typing "HOMO" for a ROHF result used to give the SOMO cube."""
+    res = run_job(XYZ_CH2, method="ROHF", spin=3)  # MO 1-3 doubly, 4-5 singly
+    assert not res.errors, res.errors
+    loaded = load_result(res.results["chkfile"])
+    assert not loaded.errors, loaded.errors
+    tab.loading_update_struct = False
+    tab.on_load_finished(loaded.results)
+
+    tasks = []
+    for text in ("HOMO", "HOMO-1", "SOMO", "4", "LUMO"):
+        tab.mo_input.setText(text)
+        tab.add_custom_mo()
+        item = tab.orb_list.item(tab.orb_list.count() - 1)
+        tasks.append(item.data(Qt.ItemDataRole.UserRole))
+    props = run_properties(tab.chkfile_path, tasks, res.results["out_dir"])
+    assert not props.errors, props.errors
+    assert [Path(f).name for f in props.results["files"]] == [
+        "003_HOMO.cube",
+        "002_HOMO-1.cube",
+        "005_SOMO.cube",
+        "004_SOMO-1.cube",
+        "006_LUMO.cube",
+    ]
+    tab.disable_existing_analysis_items(props.results["files"])
+    assert not [d for _, d, enabled in _items(tab) if enabled and d in tasks]

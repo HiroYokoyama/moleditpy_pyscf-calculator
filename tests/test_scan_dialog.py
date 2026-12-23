@@ -93,6 +93,9 @@ scan_mod = _load_module_direct(
     os.path.join("pyscf_calculator", "scan_dialog.py"),
     "pyscf_calculator_scan_dialog_under_test",
 )
+# The stubs are the MagicMock class itself; tests that set .critical (say) on it
+# would change every mock of the run, so give this module its own instances.
+scan_mod.QMessageBox = MagicMock()
 ScanDialog = scan_mod.ScanDialog
 
 

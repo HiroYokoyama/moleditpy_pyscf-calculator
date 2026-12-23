@@ -1,7 +1,7 @@
 # First-party code: GPLv3 with the permission in GEOMETRIC_EXCEPTION.
 # Separately installed dependencies retain their own license terms.
 PLUGIN_NAME = "PySCF Calculator"
-PLUGIN_VERSION = "5.1.3"
+PLUGIN_VERSION = "5.1.4"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = "Perform PySCF quantum chemistry calculations directly in MoleditPy. Features: Single Point Energy (RHF/UHF/DFT), Geometry Optimization (GeomeTRIC/Berny), Frequency Analysis, and interactive 3D visualization of Molecular Orbitals (HOMO/LUMO) and Electrostatic Potential (ESP) mapped on Density surfaces."
 PLUGIN_DEPENDENCIES = ["pyscf", "geometric", "numpy"]
@@ -42,18 +42,10 @@ def initialize(context):
         # An open dialog would otherwise keep showing the previous project's
         # settings, and the next save would write them over the loaded ones.
         dlg = context.get_window("dialog")
-        if dlg is None or not hasattr(dlg, "load_settings"):
+        if dlg is None or not hasattr(dlg, "on_project_loaded"):
             return
         try:
-            worker = getattr(getattr(dlg, "calc_tab", None), "worker", None)
-            if worker is not None:
-                if hasattr(dlg, "log"):
-                    dlg.log(
-                        "Project loaded while a calculation is running; "
-                        "its settings apply after you reopen this dialog."
-                    )
-                return
-            dlg.load_settings()
+            dlg.on_project_loaded()
         except RuntimeError:  # the dialog's widgets are already gone
             pass
 
@@ -86,7 +78,14 @@ def initialize(context):
         dlg = context.get_window("dialog")
         if dlg is not None:
             try:
-                if dlg.isVisible():
+                # Esc only hides the dialog and its calculation goes on. Qt sends
+                # a hidden dialog no closeEvent: replacing it would destroy the
+                # running thread, which aborts the whole application.
+                hidden = getattr(dlg, "closing", True) is False and not dlg.isVisible()
+                if hidden:
+                    dlg.show()
+                    dlg.apply_pending_settings()
+                if hidden or dlg.isVisible():
                     dlg.raise_()
                     dlg.activateWindow()
                     return

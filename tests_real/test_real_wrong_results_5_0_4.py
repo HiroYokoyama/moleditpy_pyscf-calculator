@@ -244,7 +244,10 @@ def test_numerical_hessian_leaves_the_reported_scf_in_the_checkpoint(
 
 
 def test_ion_dipole_does_not_depend_on_position(run_job):
-    """OH- gave 1.1 D at the origin and 48 D moved 10 A along x."""
+    """OH- gave 1.1 D at the origin and 48 D moved 10 A along x. The origin is
+    the centre of mass, as PySCF gives it when asked."""
+    from pyscf.data import elements
+
     here = "2\nOH-\nO 0 0 0\nH 0 0 0.97"
     there = "2\nOH-\nO 10 0 0\nH 10 0 0.97"
     a = run_job(here, charge=-1, basis="6-31g")
@@ -253,7 +256,16 @@ def test_ion_dipole_does_not_depend_on_position(run_job):
     assert a.results["dipole_total_debye"] == pytest.approx(
         b.results["dipole_total_debye"], abs=1e-4
     )
-    assert a.results["dipole_total_debye"] < 5
+    for xyz, res in ((here, a), (there, b)):
+        mol = gto.M(atom=xyz_atoms(xyz), basis="6-31g", charge=-1, verbose=0)
+        masses = np.array([elements.MASSES[8], elements.MASSES[1]])
+        com = masses @ mol.atom_coords() / masses.sum()
+        ref = scf.RHF(mol).run(conv_tol=1e-10)
+        np.testing.assert_allclose(
+            res.results["dipole_debye"],
+            ref.dip_moment(unit="Debye", origin=com, verbose=0),
+            atol=1e-4,
+        )
 
 
 # --- Dispersion -----------------------------------------------------------

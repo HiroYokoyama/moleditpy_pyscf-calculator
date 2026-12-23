@@ -22,6 +22,7 @@ from conftest import (
     XYZ_NH3_PLANAR,
     XYZ_OH,
     atom_xyz,
+    check_scan_geometry,
     xyz_atoms,
 )
 from pyscf import dft, gto, lib, scf
@@ -395,6 +396,7 @@ def test_rigid_angle_scan(run_job):
     }
     res = run_job(XYZ_H2O, job_type="Rigid Surface Scan", scan_params=params)
     _scan_energy_check(res)
+    check_scan_geometry(res, params, abs_tol=1e-3)
     assert res.results["scan_type"] == "Angle"
 
 
@@ -408,7 +410,7 @@ def test_rigid_dihedral_scan(run_job):
     }
     res = run_job(XYZ_H2O2, job_type="Rigid Surface Scan", scan_params=params)
     _scan_energy_check(res)
-    assert [round(p["value"]) for p in res.results["scan_results"]] == [90, 180]
+    check_scan_geometry(res, params, abs_tol=1e-3)
 
 
 def test_relaxed_distance_scan(run_job):
@@ -416,8 +418,7 @@ def test_relaxed_distance_scan(run_job):
     params = {"type": "Dist", "atoms": [0, 1], "start": 0.7, "end": 0.8, "steps": 2}
     res = run_job(XYZ_H2, job_type="Relaxed Surface Scan", scan_params=params)
     _scan_energy_check(res)
-    vals = [p["value"] for p in res.results["scan_results"]]
-    assert vals == pytest.approx([0.7, 0.8], abs=1e-3)
+    check_scan_geometry(res, params, abs_tol=1e-3)
 
 
 def test_relaxed_dihedral_scan(run_job):
@@ -432,8 +433,7 @@ def test_relaxed_dihedral_scan(run_job):
     }
     res = run_job(XYZ_H2O2, job_type="Relaxed Surface Scan", scan_params=params)
     _scan_energy_check(res)
-    vals = [p["value"] for p in res.results["scan_results"]]
-    assert vals == pytest.approx([140.0, 180.0], abs=0.1)
+    check_scan_geometry(res, params, abs_tol=0.1)
     assert os.path.exists(os.path.join(res.results["out_dir"], "scan_info.json"))
 
 

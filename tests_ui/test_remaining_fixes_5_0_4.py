@@ -69,7 +69,7 @@ def test_modes_are_normalised_to_unit_peak_displacement(plugin):
 def test_modes_animate_on_the_calculated_geometry(plugin, context, app):
     """The modes belong to the job geometry: the editor's (possibly edited)
     structure is replaced while viewing and restored afterwards."""
-    mol = _h2o_mol()
+    mol = context.current_molecule = _h2o_mol()
     editor = mol.GetConformer().GetPositions().copy()
     job = editor.copy()
     job[1, 1] += 0.2  # a different structure (e.g. before optimisation)
@@ -89,6 +89,12 @@ def test_modes_animate_on_the_calculated_geometry(plugin, context, app):
     d_rest = np.linalg.norm(fv.rest_coords[1] - fv.rest_coords[0])
     assert abs(d_job - d_rest) < 1e-9
     assert np.abs(fv.rest_coords.mean(axis=0) - editor.mean(axis=0)).max() < 1e-9
+    # the modes turned with it: same components along the job's own atoms
+    raw = plugin("freq_vis").normalize_modes(_modes(3, 3))
+    job_c, rest_c = job - job.mean(axis=0), fv.rest_coords - fv.rest_coords.mean(axis=0)
+    np.testing.assert_allclose(
+        fv.modes @ rest_c.T, raw @ job_c.T, atol=1e-9
+    )
     fv.list_freq.setCurrentItem(fv.list_freq.topLevelItem(0))
     np.testing.assert_allclose(mol.GetConformer().GetPositions(), fv.rest_coords)
     fv.select_none()
@@ -181,19 +187,22 @@ def test_settings_that_cannot_be_restored_are_reported(plugin, dialog):
     assert "job_type" in dialog.calc_tab.log_text.toPlainText()
 
 
-def test_project_load_refreshes_an_open_dialog(plugin, dialog):
+def test_project_load_refreshes_an_open_dialog(plugin, dialog, app):
     init = plugin("__init__")
     ctx = MagicMock()
     ctx.get_window.return_value = dialog
     init.initialize(ctx)
     dialog.settings = init.PLUGIN_SETTINGS  # as show_dialog builds it
     load = ctx.register_load_handler.call_args[0][0]
+    dialog.show()
     dialog.calc_tab.basis_combo.setCurrentText("sto-3g")
     load({"basis": "6-31g"})
+    app.processEvents()  # applied once the host has finished opening it
     assert dialog.calc_tab.basis_combo.currentText() == "6-31g"
     dialog.calc_tab.worker = object()  # a running calculation is left alone
     try:
         load({"basis": "sto-3g"})
+        app.processEvents()
         assert dialog.calc_tab.basis_combo.currentText() == "6-31g"
     finally:
         dialog.calc_tab.worker = None

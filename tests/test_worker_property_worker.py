@@ -184,50 +184,95 @@ class TestPropertyWorkerEmptyTasks(unittest.TestCase):
 
 class TestHomoLumoDetection(unittest.TestCase):
     """
-    The HOMO/LUMO detection side-effect is visible through completed task
-    execution.  We verify it by checking that the run completes (finished
-    emitted, no error) for each mo_occ format.
+    HOMO/LUMO tasks for each mo_occ format, checked on what is written: the
+    coefficient column handed to cubegen and the cube's file name.
     """
 
     @classmethod
     def setUpClass(cls):
         cls.mod = _load_worker_mod(MagicMock())
 
-    def _assert_completes(self, mo_occ, mo_coeff=None):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            if mo_coeff is not None:
-                _mock_pyscf_checkpoint(self.mod, mo_occ, mo_coeff)
-            pw = _run_with_tasks(self.mod, [], mo_occ, out_dir=tmpdir)
-            pw.finished_signal.emit.assert_called_once()
+    def _cubes(self, tasks, mo_occ, mo_coeff):
+        """[(file name, coefficient column)] of the cubes made for *tasks*."""
+        _mock_pyscf_checkpoint(self.mod, mo_occ, mo_coeff)
+        made = []
+
+        def orbital(_mol, path, coeff, **_grid):
+            made.append((os.path.basename(path), coeff.tolist()))
+
+        self.mod.pyscf.tools.cubegen.orbital = orbital
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            # deferred relative import: this file loads worker.py on its own
+            patch.object(self.mod.PropertyWorker, "_unique_path", lambda _self, p: p),
+            patch.object(self.mod, "redirected_output"),
+        ):
+            pw = _make_property_worker(self.mod, tasks, tmpdir)
+            pw.run()
             pw.error_signal.emit.assert_not_called()
+            pw.finished_signal.emit.assert_called_once()
+            files = pw.result_signal.emit.call_args[0][0]["files"]
+        self.assertEqual([os.path.basename(f) for f in files], [n for n, _ in made])
+        return made
+
+    # Column i of the coefficients holds i (+10 for beta) in every row.
+    ALPHA = np.tile(np.arange(4.0), (4, 1))
+    BETA = ALPHA + 10.0
 
     def test_rhf_1d_ndarray(self):
-        """RHF: 1D numpy array — standard path."""
-        self._assert_completes(np.array([2.0, 2.0, 0.0, 0.0]))
+        made = self._cubes(
+            ["HOMO", "LUMO", "HOMO-1", "LUMO+1"],
+            np.array([2.0, 2.0, 0.0, 0.0]),
+            self.ALPHA,
+        )
+        self.assertEqual(
+            made,
+            [
+                ("002_HOMO.cube", [1.0] * 4),
+                ("003_LUMO.cube", [2.0] * 4),
+                ("001_HOMO-1.cube", [0.0] * 4),
+                ("004_LUMO+1.cube", [3.0] * 4),
+            ],
+        )
 
     def test_uhf_tuple(self):
-        """UHF: tuple of (alpha_occ, beta_occ) arrays."""
-        alpha = np.array([1.0, 1.0, 0.0])
-        beta = np.array([1.0, 0.0, 0.0])
-        mo_coeff = (np.eye(3), np.eye(3))
-        _mock_pyscf_checkpoint(self.mod, (alpha, beta), mo_coeff)
-        with tempfile.TemporaryDirectory() as tmpdir:
-            pw = _run_with_tasks(self.mod, [], (alpha, beta), out_dir=tmpdir)
-            pw.finished_signal.emit.assert_called_once()
+        occ = (np.array([1.0, 1.0, 1.0, 0.0]), np.array([1.0, 0.0, 0.0, 0.0]))
+        made = self._cubes(
+            ["HOMO_A", "LUMO_A", "HOMO_B", "LUMO_B"], occ, (self.ALPHA, self.BETA)
+        )
+        self.assertEqual(
+            made,
+            [
+                ("003a_HOMO.cube", [2.0] * 4),
+                ("004a_LUMO.cube", [3.0] * 4),
+                ("001b_HOMO.cube", [10.0] * 4),
+                ("002b_LUMO.cube", [11.0] * 4),
+            ],
+        )
 
-    def test_roks_2d_ndarray(self):
-        """ROKS: 2D numpy array (2, N)."""
-        mo_occ = np.array([[2.0, 1.0, 0.0], [2.0, 0.0, 0.0]])
-        self._assert_completes(mo_occ)
+    def test_restricted_open_shell_1d(self):
+        """PySCF writes one 0/1/2 array; the SOMO is the highest occupied."""
+        made = self._cubes(
+            ["HOMO", "LUMO"], np.array([2.0, 1.0, 0.0, 0.0]), self.ALPHA
+        )
+        self.assertEqual(
+            made, [("002_SOMO.cube", [1.0] * 4), ("003_LUMO.cube", [2.0] * 4)]
+        )
 
-    def test_list_fallback(self):
-        """Fallback: plain Python list of occupation numbers."""
-        self._assert_completes([2.0, 2.0, 0.0, 0.0])
+    def test_2d_occupation_follows_alpha(self):
+        occ = np.array([[1.0, 1.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0]])
+        made = self._cubes(["HOMO", "LUMO"], occ, self.ALPHA)
+        self.assertEqual(
+            made, [("003_HOMO.cube", [2.0] * 4), ("004_LUMO.cube", [3.0] * 4)]
+        )
 
-    def test_all_occupied_lumo_guard(self):
-        """All occupied: lumo_idx stays -1 → guard sets it to homo_idx + 1."""
-        # All orbitals occupied → lumo_idx never set → guard kicks in
-        self._assert_completes(np.array([2.0, 2.0, 2.0]))
+    def test_plain_list_occupation(self):
+        made = self._cubes(["HOMO"], [2.0, 2.0, 0.0, 0.0], self.ALPHA)
+        self.assertEqual(made, [("002_HOMO.cube", [1.0] * 4)])
+
+    def test_all_occupied_has_no_lumo(self):
+        made = self._cubes(["LUMO", "HOMO"], np.array([2.0] * 4), self.ALPHA)
+        self.assertEqual(made, [("004_HOMO.cube", [3.0] * 4)])
 
 
 # ===========================================================================

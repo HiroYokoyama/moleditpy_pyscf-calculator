@@ -56,9 +56,9 @@ class TestUtils(unittest.TestCase):
         conf_mock = MagicMock()
 
         pos0 = MagicMock()
-        pos0.x, pos0.y, pos0.z = 0.0, 0.0, 0.0
+        pos0.x, pos0.y, pos0.z = 0.1, -0.2, 0.3
         pos1 = MagicMock()
-        pos1.x, pos1.y, pos1.z = 1.0, 0.0, 0.0
+        pos1.x, pos1.y, pos1.z = 1.25, 2.5, -3.75
         conf_mock.GetAtomPosition.side_effect = [pos0, pos1]
 
         mol_mock.GetConformer.return_value = conf_mock
@@ -72,8 +72,10 @@ class TestUtils(unittest.TestCase):
         xyz = utils.rdkit_to_xyz(mol_mock)
         lines = xyz.split("\n")
         self.assertEqual(lines[0], "2")
-        self.assertIn("H 0.000000 0.000000 0.000000", xyz)
-        self.assertIn("O 1.000000 0.000000 0.000000", xyz)
+        self.assertEqual(
+            lines[2:],
+            ["H 0.100000 -0.200000 0.300000", "O 1.250000 2.500000 -3.750000"],
+        )
 
     def test_update_molecule_from_xyz_pdb_format(self):
         context = MagicMock()

@@ -399,6 +399,36 @@ class TestRigidScan(unittest.TestCase):
         self.assertIn("step 3 failed: SCF blew up", logs)
         self.assertIn("Rigid scan incomplete: only 2 of 4", logs)
 
+    def test_status_is_written_before_the_result_is_announced(self):
+        """The viewer opens on the result signal and reads the status then."""
+        seen = []
+        emit = _mod.PySCFWorker._write_job_status
+
+        def write(worker, status, *args, **kwargs):
+            seen.append((status, worker.result_signal.emit.call_count))
+            return emit(worker, status, *args, **kwargs)
+
+        for steps, fail_at, expected in ((2, None, "completed"), (3, 1, "incomplete")):
+            mf = FakeMF()
+            kernel = mf.kernel
+
+            def step(dm0=None, mf=mf, kernel=kernel, fail_at=fail_at):
+                if len(mf.kernel_dm0) == fail_at:
+                    raise RuntimeError("SCF blew up")
+                return kernel(dm0)
+
+            mf.kernel = step
+            chem_mock, _rw_mol, _conf = _make_rd_stub()
+            params = {
+                "type": "Dist", "atoms": [0, 1], "start": .7, "end": .9, "steps": steps
+            }
+            seen.clear()
+            with patch.object(_mod.PySCFWorker, "_write_job_status", write):
+                _run(
+                    _base_config("Rigid Scan", params), fake_mf=mf, chem_mock=chem_mock
+                )
+            self.assertIn((expected, 0), seen)
+
     def test_failure_at_the_first_point_is_an_error(self):
         class FailingMF(FakeMF):
             def kernel(self, dm0=None):

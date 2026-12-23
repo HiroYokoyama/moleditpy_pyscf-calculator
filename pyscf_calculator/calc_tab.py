@@ -1,5 +1,5 @@
 
-from ._qt_callbacks import connect_queued
+from ._qt_callbacks import connect_queued, guard_quit
 import contextlib
 import logging
 import os
@@ -299,7 +299,7 @@ class CalcTab(QWidget):
             "charge" in self.settings or "spin" in self.settings
         )
         if self.context and self.context.current_molecule and not restored:
-            QTimer.singleShot(100, self.auto_detect_charge_spin)
+            QTimer.singleShot(100, self._auto_detect_on_open)
 
         # Threads
         self.spin_threads = QSpinBox()
@@ -411,6 +411,11 @@ class CalcTab(QWidget):
 
         self.job_type_combo.setCurrentText("Optimization + Frequency")
 
+        # The method Auto Detect replaced by UKS/UHF, else None.
+        self.auto_method_from = None
+        self.method_combo.currentTextChanged.connect(self._on_method_changed)
+        self.method_combo.activated.connect(self._on_method_changed)
+
     def update_options(self, text=None):
         method = self.method_combo.currentText()
         is_dft = "KS" in method
@@ -449,7 +454,17 @@ class CalcTab(QWidget):
                 if getattr(self, w, None) is not None:
                     getattr(self, w).setVisible(has_freq)
 
-    def auto_detect_charge_spin(self):
+    def _on_method_changed(self, *_args):
+        self.auto_method_from = None  # the user's choice from now on
+
+    def _auto_detect_on_open(self):
+        """The Auto Detect that runs by itself. A UKS/UHF the user chose (or
+        saved as default) is meant, e.g. for broken symmetry; only one that
+        Auto Detect itself set for an odd electron count is taken back."""
+        if self.context.current_molecule:  # it may be gone since the opening
+            self.auto_detect_charge_spin(keep_method=self.auto_method_from is None)
+
+    def auto_detect_charge_spin(self, *_args, keep_method=False):
         if not self.context or not self.context.current_molecule:
             QMessageBox.warning(self, "Warning", "No molecule loaded.")
             return
@@ -491,7 +506,9 @@ class CalcTab(QWidget):
             new_method = current_method
 
             if suggested_spin == 1:
-                if current_method == "UHF":
+                if keep_method:
+                    pass
+                elif current_method == "UHF":
                     new_method = "RHF"
                 elif current_method == "UKS":
                     new_method = "RKS"
@@ -503,6 +520,7 @@ class CalcTab(QWidget):
 
             if new_method != current_method:
                 self.method_combo.setCurrentText(new_method)
+                self.auto_method_from = current_method if suggested_spin == 2 else None
                 self.log(f"Auto-Detect: Switched method to {new_method} based on spin.")
 
             if has_transition_metal:
@@ -749,9 +767,6 @@ class CalcTab(QWidget):
             )
             return
 
-        self.parent_dialog.btn_load_geom.setEnabled(False)
-        self.parent_dialog.optimized_xyz = None
-
         if PySCFWorker is None:
             self.log("Error: Could not import PySCFWorker. Check installation.")
             return
@@ -776,6 +791,7 @@ class CalcTab(QWidget):
             cleanup=(self.worker.finished,),
         )
 
+        guard_quit(self.worker)
         self.worker.start()
 
     def _confirm_charge(self, mol):
@@ -891,6 +907,12 @@ class CalcTab(QWidget):
             self.log("Calculation stopped.")
         self.worker = None
         self.cleanup_ui_state()
+        # A project opened during the run waited for the worker to exit.
+        apply_pending = getattr(
+            getattr(self, "parent_dialog", None), "apply_pending_settings", None
+        )
+        if apply_pending is not None:
+            apply_pending()
 
     def log(self, message):
         self.log_text.append(message)
@@ -905,8 +927,14 @@ class CalcTab(QWidget):
         cursor.insertText(text)
         self.log_text.setTextCursor(cursor)
 
+    def _stop_was_requested(self):
+        """A signal emitted just before Stop is still delivered after it."""
+        return getattr(self.worker, "_stop_requested", False) is True
+
     @Slot()
     def on_finished(self):
+        if self._stop_was_requested():
+            return
         self.parent_dialog.update_internal_state()
 
         if self.context:
@@ -925,6 +953,8 @@ class CalcTab(QWidget):
 
     @Slot(str)
     def on_error(self, err_msg):
+        if self._stop_was_requested():
+            return
         self.log(f"\nERROR: {err_msg}")
         QMessageBox.critical(self, "Calculation Error", err_msg)
         self.cleanup_ui_state()
