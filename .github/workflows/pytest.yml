@@ -5,6 +5,7 @@ on:
     branches: [ "main", "master" ]
   pull_request:
     branches: [ "main", "master" ]
+  workflow_call:  # release.yml runs these tests before it publishes
   workflow_dispatch:
     inputs:
       moleditpy_ref:

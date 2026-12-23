@@ -1,6 +1,6 @@
 # PySCF Calculator — Test Suite
 
-277 tests across 24 files. All run headlessly — no display server, no PySCF
+All tests run headlessly — no display server, no PySCF
 installation, no real Qt required. PySide6, PySCF, and RDKit are fully mocked
 at module level in each file that needs them.
 
@@ -60,7 +60,7 @@ python -m pytest tests/ -k "TestSinglePointCompletion"
 
 ## Test files — detailed
 
-### `test_plugin_integration.py` — PluginContext contract (25 tests)
+### `test_plugin_integration.py` — PluginContext contract
 
 Tests the integration boundary between the plugin and the MoleditPy host.
 Uses a two-tier strategy — see [Integration Test Strategy](#integration-test-strategy).

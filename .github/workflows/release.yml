@@ -19,7 +19,14 @@ permissions:
   contents: write
 
 jobs:
+  # A tag on a commit whose tests fail is neither released nor archived.
+  tests:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/pytest.yml
+
   release:
+    needs: tests
     runs-on: ubuntu-latest
 
     steps:
