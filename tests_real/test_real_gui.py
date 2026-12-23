@@ -14,7 +14,7 @@ import pytest
 
 pyscf = pytest.importorskip("pyscf")
 pytest.importorskip("rdkit")
-pytest.importorskip("PySide6.QtWidgets")
+pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)  # or no libEGL
 pytest.importorskip("pyvista")
 pytest.importorskip("matplotlib")
 

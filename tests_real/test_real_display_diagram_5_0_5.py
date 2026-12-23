@@ -4,6 +4,11 @@ import os
 import types
 
 import numpy as np
+import pytest
+
+pytest.importorskip("pyscf")
+pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)  # or no libEGL
+
 from conftest import XYZ_OH, atom_xyz, load_plugin_modules
 from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtGui import QMouseEvent
