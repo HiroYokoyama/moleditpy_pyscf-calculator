@@ -82,6 +82,27 @@ def test_rigid_scan_moves_only_what_it_should(atoms, start, end, tol, fixed, run
                 )
 
 
+@pytest.mark.parametrize(
+    "kind,xyz",
+    [
+        ("Angle", "3\nCO2\nO 0 0 -1.19\nC 0 0 0\nO 0 0 1.19"),
+        ("Dihedral", "4\nC2H2\nH 0 0 -1.66\nC 0 0 -0.6\nC 0 0 0.6\nH 0 0 1.66"),
+    ],
+)
+def test_rigid_scan_of_a_linear_molecule_names_the_atoms(kind, xyz, run_job):
+    """The angle blamed a ring, the dihedral sent NaN coordinates to PySCF."""
+    params = {
+        "type": kind,
+        "atoms": list(range(int(xyz[0]))),
+        "start": 120.0,
+        "end": 150.0,
+        "steps": 2,
+    }
+    res = run_job(xyz, job_type="Rigid Surface Scan", scan_params=params)
+    assert res.results is None
+    assert len(res.errors) == 1 and "lie on one line" in res.errors[0]
+
+
 def test_relaxed_angle_scan_hits_targets_and_reports_true_energies(run_job):
     """The final SCF of each point used `.mol =` instead of reset()."""
     pytest.importorskip("geometric")

@@ -11,7 +11,7 @@ pyscf = pytest.importorskip("pyscf")
 pytest.importorskip("rdkit")
 pytest.importorskip("PySide6.QtCore")
 
-from conftest import XYZ_H2O, XYZ_H2O2, load_plugin_modules, xyz_atoms
+from conftest import XYZ_H2O, XYZ_H2O2, xyz_atoms
 from pyscf import dft, gto, scf
 
 XYZ_HI = """2
@@ -205,7 +205,6 @@ def test_symmetry_number_of_a_nearly_symmetric_geometry(run_job):
     G off by RT ln 2 for water (RT ln 12 for methane)."""
     from pyscf.hessian import thermo
 
-    worker, _ = load_plugin_modules()
     res = run_job(XYZ_H2O_NEAR_C2V, job_type="Frequency")
     assert not res.errors, res.errors
     t = res.results["thermo_data"]
@@ -217,10 +216,8 @@ def test_symmetry_number_of_a_nearly_symmetric_geometry(run_job):
     freq = thermo.harmonic_analysis(mol, mf.Hessian().kernel())
     raw = thermo.thermo(mf, freq["freq_au"], 298.15, 101325)
     assert raw["sym_number"][0] == 1
-    fixed = worker.apply_symmetry_number(raw, 2, 298.15)
     rt_ln2 = pyscf.data.nist.BOLTZMANN / pyscf.data.nist.HARTREE2J * 298.15 * np.log(2)
-    assert raw["G_tot"][0] - fixed["G_tot"][0] == pytest.approx(-rt_ln2, rel=1e-9)
-    assert t["G_tot"][0] == pytest.approx(fixed["G_tot"][0], abs=1e-6)
+    assert t["G_tot"][0] == pytest.approx(raw["G_tot"][0] + rt_ln2, abs=1e-6)
 
 
 def test_numerical_hessian_leaves_the_reported_scf_in_the_checkpoint(

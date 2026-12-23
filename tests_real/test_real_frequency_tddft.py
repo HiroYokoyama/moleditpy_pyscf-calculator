@@ -10,7 +10,7 @@ pyscf = pytest.importorskip("pyscf")
 pytest.importorskip("rdkit")
 pytest.importorskip("PySide6.QtCore")
 
-from conftest import XYZ_H2O, xyz_atoms
+from conftest import XYZ_H2O, XYZ_OH, xyz_atoms
 from pyscf import gto, scf, tdscf
 from pyscf.data import nist
 from pyscf.hessian import thermo
@@ -77,8 +77,8 @@ def test_solvated_analytic_hessian_skips_cleanly_or_is_right(run_job):
     vacuum frequencies. If a later PySCF makes it work, it must agree with
     the numerical one."""
     res = run_job(XYZ_H2O, job_type="Frequency", solvent="Water")
-    assert not res.errors, res.errors
     if "freq_data" not in res.results:
+        assert len(res.errors) == 1 and "Hessian: Numerical" in res.errors[0]
         assert "Hessian: Numerical" in res.log
         assert "Frequency analysis failed" not in res.log
         return
@@ -91,6 +91,14 @@ def test_solvated_analytic_hessian_skips_cleanly_or_is_right(run_job):
         )
     )
     assert np.allclose(_freqs(res), fd, atol=3.0)
+
+
+def test_rohf_without_an_analytic_hessian_says_so(run_job):
+    """Only the log told that a ROHF frequency job had no frequencies."""
+    res = run_job(XYZ_OH, job_type="Frequency", method="ROHF", spin=2)
+    assert len(res.errors) == 1 and "Hessian: Numerical" in res.errors[0]
+    assert "freq_data" not in res.results
+    assert res.results["mo_energy"]
 
 
 def test_tddft_matches_direct_pyscf(run_job):
