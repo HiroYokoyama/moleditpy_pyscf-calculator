@@ -116,7 +116,6 @@ def test_frequency_stores_intensities_and_geometry(worker, tmp_path, monkeypatch
     mf = SimpleNamespace(e_tot=-1.0, converged=True)
     results = {"opt_converged": True}
     w._report_imaginary_modes = MagicMock(return_value=0)
-    w._fix_symmetry_number = lambda t, mol, temp: t
     w._run_frequency(mf, mol, "Frequency", "RHF", results)
     fd = results["freq_data"]
     assert fd["intensities"] == pytest.approx([974.8801 * 0.25])

@@ -401,10 +401,10 @@ class TestOnDocumentResetClearsScanParams(unittest.TestCase):
         dlg.on_document_reset()
         self.assertIsNone(dlg.calc_tab.scan_params)
 
-    def test_scan_config_button_hidden(self):
+    def test_scan_config_button_follows_the_default_job_type(self):
         dlg = self._make_dialog()
         dlg.on_document_reset()
-        dlg.calc_tab.btn_scan_config.hide.assert_called_once()
+        dlg.calc_tab.update_options.assert_called_once()
 
 
 if __name__ == "__main__":

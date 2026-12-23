@@ -922,7 +922,7 @@ class TestFitMappedRange(unittest.TestCase):
         vt.mapped_visualizer = mv
         vt.m_min_spin.minimum.return_value = -1.0
         vt.m_max_spin.maximum.return_value = 1.0
-        with patch.object(vt, "update_mapped_vis") as mock_upd:
+        with patch.object(vt, "update_visualization") as mock_upd:
             vt.fit_mapped_range()
         # both spins can hold both values (Fit used to widen one side only)
         for spin in (vt.m_min_spin, vt.m_max_spin):

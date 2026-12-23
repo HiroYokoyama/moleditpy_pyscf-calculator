@@ -4,6 +4,7 @@ import math
 import os
 
 import matplotlib
+import numpy as np
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
@@ -84,6 +85,10 @@ class MplCanvas(FigureCanvasQTAgg):
 
 
 class ScanResultDialog(QDialog):
+    _detached = False  # the document's molecule was replaced by another one
+    _document_mol = None  # what this viewer last put into the document
+    _undo_due = False
+
     def __init__(
         self,
         parent=None,
@@ -122,6 +127,14 @@ class ScanResultDialog(QDialog):
 
     def init_ui(self):
         layout = QVBoxLayout(self)
+
+        self.lbl_detached = QLabel(
+            "The molecule in the editor was replaced: scan frames are no longer "
+            "shown there. Load the scan again to view them."
+        )
+        self.lbl_detached.setWordWrap(True)
+        self.lbl_detached.setVisible(False)
+        layout.addWidget(self.lbl_detached)
 
         # 1. Graph
         self.canvas = MplCanvas(self, width=5, height=4, dpi=100)
@@ -437,6 +450,7 @@ class ScanResultDialog(QDialog):
             # Set as current molecule in context
             if self.context and getattr(self, "update_structure", True):
                 self.context.current_molecule = self.base_mol
+                self._taken_over()
                 # context.current_molecule's setter only pushes the mol to
                 # the 3D view; it does not touch the unsaved-changes flag
                 # (see PluginContext.current_mol in the main app), so we
@@ -448,6 +462,7 @@ class ScanResultDialog(QDialog):
                 # Initial draw
                 self.context.draw_molecule_3d(self.base_mol)
                 self.context.reset_3d_camera()
+                self._push_undo()
             if hasattr(mw, "view_3d_manager") and hasattr(
                 mw.view_3d_manager, "plotter"
             ):
@@ -543,8 +558,62 @@ class ScanResultDialog(QDialog):
         self.highlight_point(idx)
         self.update_viewer(idx)
 
+    def _taken_over(self):
+        self._document_mol = self.context.current_molecule
+        self._undo_due = True
+
+    def _push_undo(self):
+        """One undo entry per takeover, so that Undo brings the old molecule back."""
+        if not self._undo_due:
+            return
+        mw = self.context.get_main_window()
+        eam = getattr(mw, "edit_actions_manager", None)
+        if not hasattr(eam, "push_undo_state"):
+            self._undo_due = False
+            return
+        stack = getattr(eam, "undo_stack", None)
+        top = stack[-1] if stack else None
+        eam.push_undo_state()
+        # The host skips a frame equal to the old molecule: try the next one.
+        self._undo_due = bool(stack) and stack[-1] is top
+
+    def _is_scan_frame(self, mol):
+        """True for a copy (undo, redo) of a molecule this viewer has shown."""
+        try:
+            symbols = [a.GetSymbol() for a in mol.GetAtoms()]
+            coords = mol.GetConformer().GetPositions()
+            for xyz in self.trajectory:
+                rows = [ln.split() for ln in xyz.strip().split("\n")]
+                rows = [r for r in rows[2 if len(rows[0]) == 1 else 0 :] if len(r) >= 4]
+                if [r[0] for r in rows] == symbols and np.allclose(
+                    np.array([r[1:4] for r in rows], dtype=float), coords, atol=1e-3
+                ):
+                    return True
+        except (AttributeError, IndexError, RuntimeError, TypeError, ValueError):
+            pass  # no molecule, or one without coordinates
+        return False
+
+    def _document_changed(self):
+        """True once the document holds another molecule than the scan's."""
+        if self._detached:
+            return True
+        current = self.context.current_molecule
+        if self._document_mol is None or current is self._document_mol:
+            return False
+        if self._is_scan_frame(current):
+            self._document_on_frame_mol = True  # hand base_mol back
+            self._undo_due = True
+            return False
+        self._detached = True
+        if self.is_playing:
+            self.toggle_play()
+        for widget in (self.btn_play, self.btn_gif, self.chk_dynamic_bonds):
+            widget.setEnabled(False)
+        self.lbl_detached.setVisible(True)
+        return True
+
     def update_viewer(self, idx):
-        if not self.context or not self.trajectory:
+        if not self.context or not self.trajectory or self._document_changed():
             return
         if not getattr(self, "update_structure", True):
             # Auto-loading history is read-only until a frame is selected.
@@ -552,6 +621,7 @@ class ScanResultDialog(QDialog):
             if self.base_mol is not None:
                 self.context.current_molecule = self.base_mol
                 self.context.mark_project_modified()
+            self._taken_over()
 
         xyz = self.trajectory[idx]
 
@@ -603,6 +673,8 @@ class ScanResultDialog(QDialog):
 
             update_molecule_from_xyz(self.context, xyz, mark_modified=False)
             self._document_on_frame_mol = True
+        self._document_mol = self.context.current_molecule
+        self._push_undo()
 
     def on_slider_change(self, val):
         self.set_frame(val)
@@ -800,6 +872,8 @@ class ScanResultDialog(QDialog):
                 QApplication.processEvents()  # Process events to ensure viewer updates
                 if getattr(self, "_is_closing", False) is True:
                     return
+                if self._detached:
+                    raise RuntimeError("The molecule in the editor was replaced.")
                 if progress.wasCanceled():
                     canceled = True
                     break

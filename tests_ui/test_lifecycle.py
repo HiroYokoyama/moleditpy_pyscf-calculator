@@ -190,6 +190,155 @@ def test_settings_survive_closing_and_reopening(host):
     assert host.dialog().calc_tab.method_combo.currentText() == "UKS"
 
 
+def _reload_plugin(host, plugin, context, monkeypatch, tmp_path):
+    """What the host's "Reload plugins" does: new modules, same windows."""
+    package = plugin("__init__").__package__
+    for name in [n for n in sys.modules if n.startswith(f"{package}.")]:
+        monkeypatch.delitem(sys.modules, name)  # put back after the test
+    init = plugin("__init__")
+    monkeypatch.setattr(
+        plugin("gui"), "_defaults_path", lambda: str(tmp_path / "none.json")
+    )
+    init.initialize(context)
+    host.reset = context.register_document_reset_handler.call_args[0][0]
+    host.load = context.register_load_handler.call_args[0][0]
+    host.save = context.register_save_handler.call_args[0][0]
+    host.menu = context.add_menu_action.call_args[0][1]
+
+
+@pytest.mark.parametrize("dialog_open", [False, True])
+def test_reloading_the_plugin_keeps_the_projects_settings(
+    host, plugin, context, app, monkeypatch, tmp_path, dialog_open
+):
+    if not dialog_open:
+        host.dialog().close()
+    stored = {"method": "UHF", "basis": "6-31g", "calc_history": [str(tmp_path / "job_9")]}
+    host.open_project(dict(stored), tmp_path / "a.pmeprj")
+    app.processEvents()
+
+    _reload_plugin(host, plugin, context, monkeypatch, tmp_path)
+
+    saved = host.save()
+    assert {k: saved[k] for k in stored} == stored
+    if dialog_open:  # it goes on working for the reloaded plugin
+        host.dialog().calc_tab.basis_combo.setCurrentText("def2-svp")
+        assert host.save()["basis"] == "def2-svp"
+    host.open_project({"method": "ROHF", "basis": "cc-pvtz"}, tmp_path / "b.pmeprj")
+    app.processEvents()
+    if not dialog_open:
+        host.menu()
+    tab = host.dialog().calc_tab
+    assert tab.method_combo.currentText() == "ROHF"
+    assert tab.basis_combo.currentText() == "cc-pvtz"
+
+
+def test_saving_with_the_dialog_closed_keeps_auto_detect_and_settings(
+    host, app, context
+):
+    from rdkit import Chem
+
+    host.dialog().calc_tab.basis_combo.setCurrentText("def2-svp")
+    host.dialog().close()
+    host.reset()  # File > New also resets the closed dialog's controls
+    context.current_molecule = Chem.MolFromXYZBlock("1\nH\nH 0 0 0\n")
+    saved = host.save()
+    assert "charge" not in saved and "spin" not in saved
+    tab = _reopen_after_auto_detect(host, app)
+    assert tab.spin_input.currentText() == "2 (Doublet)"
+    assert tab.basis_combo.currentText() == "def2-svp"
+
+
+@pytest.mark.parametrize("dialog_open", [False, True])
+def test_save_as_elsewhere_corrects_the_relative_history(
+    host, app, context, tmp_path, dialog_open
+):
+    import os
+
+    job = tmp_path / "a" / "results" / "job_1"
+    job.mkdir(parents=True)
+    if not dialog_open:
+        host.dialog().close()
+    host.open_project(
+        {"out_dir": "results", "calc_history": [os.path.join("results", "job_1")]},
+        tmp_path / "a" / "a.pmeprj",
+    )
+    app.processEvents()
+    context.mark_project_modified.reset_mock()
+
+    host.save()  # an ordinary save
+    app.processEvents()
+    context.mark_project_modified.assert_not_called()
+
+    host.save()  # Save As: the host sets the path after the save handlers
+    new_dir = tmp_path / "b"
+    context.get_main_window().init_manager.current_file_path = str(new_dir / "b.pmeprj")
+    app.processEvents()
+    context.mark_project_modified.assert_called_once()
+    saved = host.save()
+    assert saved["calc_history"] == [os.path.join("..", "a", "results", "job_1")]
+    assert not any(str(tmp_path) in str(value) for value in saved.values())
+
+    host.open_project(dict(saved), new_dir / "b.pmeprj")
+    if not dialog_open:
+        host.menu()
+    app.processEvents()
+    assert host.dialog().calc_history == [str(job)]
+
+
+def test_project_opened_right_after_a_save_keeps_its_own_history(
+    host, app, context, tmp_path
+):
+    import os
+
+    stored = {"out_dir": "results", "calc_history": [os.path.join("results", "job_1")]}
+    host.open_project(dict(stored), tmp_path / "a" / "a.pmeprj")
+    app.processEvents()
+    host.save()  # "Save changes?" while opening the next project
+    host.open_project(
+        {**stored, "calc_history": list(stored["calc_history"])},
+        tmp_path / "b" / "b.pmeprj",
+    )
+    app.processEvents()
+    context.mark_project_modified.assert_not_called()
+    assert host.dialog().calc_history == [str(tmp_path / "b" / "results" / "job_1")]
+
+
+def test_missing_latest_result_is_reported(host, app, tmp_path):
+    host.open_project({"calc_history": [str(tmp_path / "gone")]}, tmp_path / "b.pmeprj")
+    app.processEvents()
+    assert "latest result was not found" in host.dialog().calc_tab.log_text.toPlainText()
+
+
+def test_charge_outside_the_list_survives_reopening(host, app, tmp_path):
+    host.open_project({"charge": "6", "spin": "1 (Singlet)"}, tmp_path / "b.pmeprj")
+    app.processEvents()
+    assert host.dialog().calc_tab.charge_input.currentText() == "6"
+    assert host.save()["charge"] == "6"
+
+
+def test_new_document_keeps_the_scan_button_of_a_scan_default(host, plugin, tmp_path):
+    tab = host.dialog().calc_tab
+    tab.job_type_combo.setCurrentText("Relaxed Surface Scan")
+    host.dialog().save_custom_defaults()
+    host.reset()
+    assert tab.job_type_combo.currentText() == "Relaxed Surface Scan"
+    assert not tab.btn_scan_config.isHidden()
+
+
+@pytest.mark.parametrize("signature", [{}, {"molecule_signature": "CCO"}])
+def test_configuring_a_scan_forgets_the_previous_molecules_atoms(host, signature):
+    tab = host.dialog().calc_tab
+    tab.scan_params = {
+        "type": "Dist", "atoms": [0, 8], "start": 1.0, "end": 2.0, "steps": 5, **signature
+    }
+    tab.configure_scan()  # the fixture's H2 has two atoms
+    try:
+        assert tab.scan_params is None
+        assert tab._scan_config_dlg.selected_atoms == []
+    finally:
+        tab._scan_config_dlg.close()
+
+
 def _reopen_after_auto_detect(host, app):
     """Close and reopen the dialog, with the Auto Detect run on opening."""
     host.dialog().close()
@@ -268,10 +417,21 @@ class Worker(QThread):  # one long step, deaf to Stop
         while not (self._stop_requested and sys.argv[4] == "obeys"):
             time.sleep(0.001)
 
+if sys.argv[5] == "reloaded":  # after a run with the modules loaded first
+    first = QThread()
+    app = QApplication([])
+    callbacks.guard_quit(first)
+    for name in ("_qt_callbacks", "calc_tab", "vis_tab", "gui"):
+        del sys.modules["_quit_plugin." + name]
+        delattr(package, name)
+    import _quit_plugin._qt_callbacks as callbacks
+    import _quit_plugin.calc_tab as calc_tab
+    import _quit_plugin.gui as gui
+
 callbacks._QUIT_WAIT_S = 0.5
 calc_tab.PySCFWorker = Worker
 gui._defaults_path = lambda: sys.argv[3] + "/none.json"
-app = QApplication([])
+app = QApplication.instance() or QApplication([])
 mw = QMainWindow()
 ctx = MagicMock()
 ctx.get_main_window.return_value = mw
@@ -292,13 +452,15 @@ sys.exit(app.exec())
 """
 
 
+@pytest.mark.parametrize("modules", ["first", "reloaded"])
 @pytest.mark.parametrize("step", ["obeys", "outlasts"])
-def test_quitting_the_host_during_a_run_exits_cleanly(tmp_path, step):
+def test_quitting_the_host_during_a_run_exits_cleanly(tmp_path, step, modules):
     here = Path(__file__).resolve().parent
     result = subprocess.run(
         [
             sys.executable, "-X", "faulthandler", "-c", _QUIT_SCRIPT,
             str(here), str(here.parent / "pyscf_calculator"), str(tmp_path), step,
+            modules,
         ],
         capture_output=True, text=True, encoding="utf-8", timeout=60, check=False,
     )

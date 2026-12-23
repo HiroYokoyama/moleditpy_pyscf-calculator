@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 
 def test_closing_dock_stops_animation_and_restores_coordinates(plugin, context, app):
@@ -16,7 +17,8 @@ def test_closing_dock_stops_animation_and_restores_coordinates(plugin, context, 
     vis.list_freq.setCurrentItem(vis.list_freq.topLevelItem(0))
     vis.toggle_play()
     vis.animate_frame()
-    assert not np.allclose(mol.GetConformer().GetPositions(), base)
+    drawn = context.draw_molecule_3d.call_args[0][0]
+    assert not np.allclose(drawn.GetConformer().GetPositions(), base)
     dock.close()
     app.processEvents()
     assert not vis.timer.isActive()
@@ -24,9 +26,10 @@ def test_closing_dock_stops_animation_and_restores_coordinates(plugin, context, 
     np.testing.assert_allclose(mol.GetConformer().GetPositions(), base)
 
 
-def test_run_with_animating_mode_submits_the_editor_geometry(dialog, plugin, context, app, tmp_path, monkeypatch):
-    """The viewer moves the editor's atoms; Run read them while a frame was
-    displaced and submitted that geometry."""
+@pytest.mark.parametrize("dock_closed", [False, True])
+@pytest.mark.parametrize("edited", [False, True])
+def test_run_with_a_frequency_viewer_submits_the_editor_geometry(edited, dock_closed, dialog, plugin, context, app, tmp_path, monkeypatch):
+    """Neither a displaced frame nor the geometry before the user's edit."""
     from PySide6.QtCore import Qt, QThread, Signal
     from PySide6.QtWidgets import QDockWidget
 
@@ -50,8 +53,6 @@ def test_run_with_animating_mode_submits_the_editor_geometry(dialog, plugin, con
     mw = context.get_main_window()
     mol = context.current_molecule
     atoms = [a.GetSymbol() for a in mol.GetAtoms()]
-    editor = mol.GetConformer().GetPositions()
-    editor_xyz = calc_tab_mod.rdkit_to_xyz(mol)
     vis_tab = dialog.vis_tab
     vis = plugin("freq_vis").FreqVisualizer(mw, mol, [100], np.ones((1, 2, 3)) * .1, context=context)
     dock = QDockWidget("PySCF Frequencies", mw)
@@ -63,7 +64,13 @@ def test_run_with_animating_mode_submits_the_editor_geometry(dialog, plugin, con
     vis.list_freq.setCurrentItem(vis.list_freq.topLevelItem(0))
     vis.toggle_play()
     vis.animate_frame()
-    assert calc_tab_mod.rdkit_to_xyz(mol) != editor_xyz
+    if dock_closed:
+        dock.close()
+        app.processEvents()
+    if edited:  # the host's dialogs move the atoms of the same molecule object
+        mol.GetConformer().SetAtomPosition(1, (0.0, 0.0, 1.1))
+    editor = mol.GetConformer().GetPositions()
+    editor_xyz = calc_tab_mod.rdkit_to_xyz(mol)
 
     tab = dialog.calc_tab
     tab.out_dir_edit.setText(str(tmp_path / "job"))

@@ -2,6 +2,7 @@
 from ._qt_callbacks import connect_queued, guard_quit
 import contextlib
 import logging
+import math
 import os
 
 from PySide6.QtCore import Qt, QTimer, Slot
@@ -597,6 +598,7 @@ class CalcTab(QWidget):
 
         if getattr(self, "scan_params", None) is None:
             self.scan_params = None
+        self._drop_stale_scan(self.context.current_molecule)
 
         if getattr(self, "_scan_config_dlg", None) is not None:
             try:
@@ -609,6 +611,18 @@ class CalcTab(QWidget):
         )
         self._scan_config_dlg.scan_configured.connect(self.on_scan_configured)
         self._scan_config_dlg.show()
+
+    def _drop_stale_scan(self, mol):
+        """Forget a scan that was configured on another molecule."""
+        params = self.scan_params
+        if not params:
+            return
+        # Settings of old versions have no signature to compare.
+        if not scan_signature_matches(params, mol) or any(
+            atom >= mol.GetNumAtoms() for atom in params.get("atoms", [])
+        ):
+            self.scan_params = None
+            self.log("The molecule has changed; reconfigure the scan atom selection.")
 
     def on_scan_configured(self, params):
         self.scan_params = params
@@ -641,6 +655,9 @@ class CalcTab(QWidget):
             )
             self.log(msg)
             QMessageBox.warning(self, "No Molecule", "Please load a molecule first.")
+            return
+
+        if not self._conv_tol_is_valid():
             return
 
         raw_out_dir = self.out_dir_edit.text().strip()
@@ -687,13 +704,8 @@ class CalcTab(QWidget):
                 final_out_dir = os.path.join(os.path.expanduser("~"), raw_out_dir)
 
         job_type = self.job_type_combo.currentText()
-        if (
-            "Scan" in job_type
-            and getattr(self, "scan_params", None)
-            and not scan_signature_matches(self.scan_params, self.context.current_molecule)
-        ):
-            self.scan_params = None
-            self.log("The molecule has changed; reconfigure the scan atom selection.")
+        if "Scan" in job_type and getattr(self, "scan_params", None):
+            self._drop_stale_scan(self.context.current_molecule)
         if "Scan" in job_type and not getattr(self, "scan_params", None):
             reply = QMessageBox.question(
                 self,
@@ -746,8 +758,8 @@ class CalcTab(QWidget):
             self.log(f"Error creating output directory: {e}")
             return
 
-        # The frequency viewer moves the editor's atoms (selected mode, animation
-        # frames); closing it puts the editor geometry back before it is read.
+        # The frequency viewer may show another geometry (selected mode, animation
+        # frame); closing it shows the one that is submitted.
         closed_freq_viewer = vis is not None and getattr(vis, "freq_vis", None) is not None
         if closed_freq_viewer:
             vis.close_freq_window()
@@ -793,6 +805,20 @@ class CalcTab(QWidget):
 
         guard_quit(self.worker)
         self.worker.start()
+
+    def _conv_tol_is_valid(self):
+        """False, with a message, for a tolerance the SCF would not use."""
+        text = self.edit_conv.text()
+        try:
+            value = float(text)
+        except ValueError:
+            value = math.nan
+        if math.isfinite(value) and value > 0:
+            return True
+        msg = f"Conv. Tolerance must be a positive number such as 1e-9, not {text!r}."
+        self.log(f"Not started: {msg}")
+        QMessageBox.warning(self, "Invalid Conv. Tolerance", msg)
+        return False
 
     def _confirm_charge(self, mol):
         """False when the user declines to run with a charge that differs from
