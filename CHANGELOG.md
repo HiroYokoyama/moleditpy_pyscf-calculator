@@ -15,6 +15,10 @@ From a second full review of the plugin.
 - **Wrong results, up to 5.1.4: the rotational symmetry number was too low for rounded or slightly imperfect geometries**, for example 3 instead of 12 for CH₄ or 2 instead of 12 for benzene, which made G too low by 0.7 to 1.9 kcal/mol in the cases tested. The proper rotations are now counted directly. Point groups Th, O and I work too; for an exact Th geometry the thermochemistry failed. Free energies of symmetric molecules are worth checking: the log and the thermochemistry table show the number used.
 - **Wrong results, up to 5.1.4: with Enable Symmetry, a geometry that is not stationary could be called "consistent with a minimum"** (CH₄, NH₃, benzene and other molecules with a threefold or higher axis). The gradient could not be computed there, and only a hidden message said so.
 - **Wrong results, up to 5.1.4: the final energy of a relaxed scan point could belong to another SCF solution than the one its geometry was optimized for.** The two are compared now, with a warning if they still differ.
+- **Wrong results, up to 5.1.4: Run used the geometry from before an edit if the frequency viewer had been opened,** even with its window already closed. The viewer put the old coordinates back into the editor. It now draws a copy and never changes the molecule in the editor.
+- **Wrong results, up to 5.1.4: saving a project, or an undo step, while a vibration was playing stored the displaced structure.**
+- **Wrong results, up to 5.1.4: with "Dynamic Bonds" on, the scan viewer replaced a molecule that had since been put in the editor;** with it off, it kept drawing its frames over the other molecule. It now stops and says so. Projects and jobs made from the editor while a scan viewer was open are worth checking.
+- **Wrong picture, up to 5.1.4: an orbital or ESP surface opened while a vibration was playing was drawn over displaced atoms.**
 - **Wrong results, up to 5.1.4: a convergence tolerance that is not a number** ("10^-10", "1,0e-10", empty) was replaced by PySCF's default of 1e-9 without a message. It is refused now.
 - **Data loss, up to 5.1.4: reloading plugins emptied the project's PySCF settings and result history,** and the next save stored that. With the dialog open, a project opened afterwards showed the previous project's settings. Save your project before you update from 5.1.4.
 - **Crash, up to 5.1.4: quitting during a calculation could still end abnormally after plugins had been reloaded.**
@@ -25,6 +29,9 @@ From a second full review of the plugin.
 - Saving a project while the dialog was closed stored an outdated charge and multiplicity, which switched off Auto Detect on opening.
 - "Configure Scan" did nothing after the molecule was replaced by a smaller one, and its button disappeared after File > New when a scan is the default job type.
 - A charge outside -5 to +5 is restored when the dialog or project is opened again.
+- The warning that a surface belongs to another geometry also appears when the surface is brought back after atoms were moved.
+- Cube files were not found when the result path contained brackets, for example `[Ru(bpy)3]`.
+- Undo brings back the molecule that was in the editor before a scan frame was shown.
 - The log says when imaginary modes are left out of ZPE, H, S and G.
 
 ## 5.1.4 — 2026-12-23
