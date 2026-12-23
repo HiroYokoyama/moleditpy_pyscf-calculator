@@ -461,7 +461,8 @@ class CalcTab(QWidget):
         """The Auto Detect that runs by itself. A UKS/UHF the user chose (or
         saved as default) is meant, e.g. for broken symmetry; only one that
         Auto Detect itself set for an odd electron count is taken back."""
-        self.auto_detect_charge_spin(keep_method=self.auto_method_from is None)
+        if self.context.current_molecule:  # it may be gone since the opening
+            self.auto_detect_charge_spin(keep_method=self.auto_method_from is None)
 
     def auto_detect_charge_spin(self, *_args, keep_method=False):
         if not self.context or not self.context.current_molecule:

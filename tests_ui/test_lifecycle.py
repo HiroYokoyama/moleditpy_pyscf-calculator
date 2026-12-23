@@ -223,6 +223,22 @@ def test_uks_set_for_a_radical_does_not_stick(host, app, context, confirmed):
     assert tab.method_combo.currentText() == ("UKS" if confirmed else "RKS")
 
 
+def test_auto_detect_on_opening_is_silent_without_a_molecule(
+    host, plugin, app, context, monkeypatch
+):
+    """The molecule can go between the opening and the Auto Detect run."""
+    asked = []
+    monkeypatch.setattr(
+        plugin("calc_tab").QMessageBox, "warning", lambda *a: asked.append(a[-1])
+    )
+    host.dialog().close()
+    host.menu()
+    context.current_molecule = None
+    detected = time.monotonic() + 0.3
+    pump_until(app, lambda: time.monotonic() > detected)
+    assert asked == []
+
+
 _QUIT_SCRIPT = """
 import atexit, faulthandler, sys, time, types
 from unittest.mock import MagicMock
@@ -284,7 +300,7 @@ def test_quitting_the_host_during_a_run_exits_cleanly(tmp_path, step):
             sys.executable, "-X", "faulthandler", "-c", _QUIT_SCRIPT,
             str(here), str(here.parent / "pyscf_calculator"), str(tmp_path), step,
         ],
-        capture_output=True, text=True, encoding="utf-8", timeout=60,
+        capture_output=True, text=True, encoding="utf-8", timeout=60, check=False,
     )
     assert "RUNNING" in result.stdout, result.stdout + result.stderr
     assert result.returncode == 0, (result.returncode, result.stderr)

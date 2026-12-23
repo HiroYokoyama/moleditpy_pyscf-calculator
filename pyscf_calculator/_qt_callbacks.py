@@ -11,7 +11,6 @@ from functools import lru_cache
 
 from PySide6 import QtCore
 from PySide6.QtCore import QCoreApplication, QObject, Qt, Slot
-from shiboken6 import isValid
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +32,8 @@ def guard_quit(worker):
 
 
 def _running_workers():
+    from shiboken6 import isValid
+
     return [w for w in _guarded if isValid(w) and w.isRunning()]
 
 
