@@ -67,9 +67,10 @@ def test_modes_are_normalised_to_unit_peak_displacement(plugin):
 
 
 def test_modes_animate_on_the_calculated_geometry(plugin, context, app):
-    """The modes belong to the job geometry: the editor's (possibly edited)
-    structure is replaced while viewing and restored afterwards."""
+    """The modes belong to the job geometry, which is drawn instead of the
+    editor's (possibly edited) structure without replacing it."""
     mol = context.current_molecule = _h2o_mol()
+    context.get_main_window().show()
     editor = mol.GetConformer().GetPositions().copy()
     job = editor.copy()
     job[1, 1] += 0.2  # a different structure (e.g. before optimisation)
@@ -96,9 +97,13 @@ def test_modes_animate_on_the_calculated_geometry(plugin, context, app):
         fv.modes @ rest_c.T, raw @ job_c.T, atol=1e-9
     )
     fv.list_freq.setCurrentItem(fv.list_freq.topLevelItem(0))
-    np.testing.assert_allclose(mol.GetConformer().GetPositions(), fv.rest_coords)
+
+    def drawn():
+        return context.draw_molecule_3d.call_args[0][0].GetConformer().GetPositions()
+
+    np.testing.assert_allclose(drawn(), fv.rest_coords)
     fv.select_none()
-    np.testing.assert_allclose(mol.GetConformer().GetPositions(), editor)
+    np.testing.assert_allclose(drawn(), editor)
     fv.list_freq.setCurrentItem(fv.list_freq.topLevelItem(0))
     fv.cleanup()
     np.testing.assert_allclose(mol.GetConformer().GetPositions(), editor)

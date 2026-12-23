@@ -25,13 +25,9 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from rdkit import Chem
 
 logger = logging.getLogger(__name__)
-
-try:
-    from rdkit.Geometry import Point3D
-except ImportError:
-    Point3D = None
 
 try:
     from PIL import Image
@@ -107,8 +103,8 @@ class FreqVisualizer(QWidget):
         self.modes = np.array(modes)  # NumPy array of mode vectors (Mode x N_atoms x 3)
         self.intensities = self._clean_intensities(intensities, len(self.freqs))
 
-        # Editor coordinates, restored on cleanup
         self.base_coords = self.mol.GetConformer().GetPositions()
+        self._editor_coords = self.base_coords  # as last seen in the editor
         if not np.isfinite(self.freqs).all():
             raise ValueError("Vibrational frequencies must be finite numbers.")
         if self.freqs:
@@ -142,6 +138,7 @@ class FreqVisualizer(QWidget):
         self.animation_step = 0
         self.is_playing = False
         self.vector_actor = None
+        self._frame_shown = False  # the view shows a mode, not the document
 
         self.init_ui()
         self.populate_list()
@@ -398,8 +395,8 @@ class FreqVisualizer(QWidget):
             self.timer.stop()
             self.btn_play.setText("Play")
 
-        self.reset_geometry(coords=self.base_coords)
         self.update_vectors()
+        self.restore_view()
         QApplication.processEvents()
 
     def _update_timer_interval(self):
@@ -418,6 +415,7 @@ class FreqVisualizer(QWidget):
         else:
             if not self.can_animate or not self.list_freq.currentItem():
                 return
+            self._atoms_moved()  # only a move during playback stops it
             interval = max(1, int(1000 / self.spin_fps.value()))
             self.timer.start(interval)
             self.is_playing = True
@@ -470,28 +468,59 @@ class FreqVisualizer(QWidget):
         try:
             same = [a.GetAtomicNum() for a in mol.GetAtoms()] == [
                 a.GetAtomicNum() for a in self.mol.GetAtoms()
-            ] and np.allclose(
-                mol.GetConformer().GetPositions(), self.base_coords, atol=1e-3
+            ] and any(
+                np.allclose(mol.GetConformer().GetPositions(), known, atol=1e-3)
+                for known in (self.base_coords, self._editor_coords)
             )
         except (AttributeError, RuntimeError, TypeError, ValueError):
             return False  # no molecule, or one without coordinates
         if same:
             self.mol = mol
+            self._editor_coords = mol.GetConformer().GetPositions()
         return bool(same)
 
-    def reset_geometry(self, coords=None):
-        if self._document_changed():
-            return
-        conf = self.mol.GetConformer()
-        conf.SetPositions(self.rest_coords if coords is None else coords)
+    def _atoms_moved(self):
+        """True once after the user moved atoms of the document's molecule."""
+        coords = self.mol.GetConformer().GetPositions()
+        if np.allclose(coords, self._editor_coords, atol=1e-6):
+            return False
+        self._editor_coords = coords
+        return True
 
-        # Redraw once
+    def _draw(self, mol):
         if self.context:
-            self.context.draw_molecule_3d(self.mol)
+            self.context.draw_molecule_3d(mol)
         elif hasattr(self.mw, "view_3d_manager") and hasattr(
             self.mw.view_3d_manager, "draw_molecule_3d"
         ):
-            self.mw.view_3d_manager.draw_molecule_3d(self.mol)
+            self.mw.view_3d_manager.draw_molecule_3d(mol)
+
+    def _draw_frame(self, coords):
+        """Draw a copy of the molecule at coords; the document stays as it is."""
+        frame = Chem.Mol(self.mol)
+        frame.GetConformer().SetPositions(coords)
+        self._frame_shown = True
+        self._draw(frame)
+        # Dragging an atom writes the host's position cache into the document.
+        set_cache = getattr(self.mw, "set_3d_atom_positions", None)
+        if set_cache is not None:
+            set_cache(self.mol.GetConformer().GetPositions())
+
+    def restore_view(self):
+        """Show the document's molecule again after a mode or a frame."""
+        if not self._frame_shown:
+            return
+        self._frame_shown = False
+        try:
+            if self._can_redraw():
+                self._draw(self.mol)
+        except Exception as _e:  # noqa: BLE001 -- Qt slot: an escaping exception aborts the host app (PySide6)
+            logger.warning("molecule not redrawn: %s", _e)
+
+    def reset_geometry(self):
+        if self._document_changed():
+            return
+        self._draw_frame(self.rest_coords)
 
         if not self.is_playing:
             self.update_vectors()
@@ -576,6 +605,11 @@ class FreqVisualizer(QWidget):
             return
         if getattr(self, "_animating", False):
             return  # skip if previous draw still processing events
+        if self._atoms_moved():
+            self.cleanup()  # show the edit instead of drawing over it
+            self._frame_shown = True
+            self.restore_view()
+            return
 
         item = self.list_freq.currentItem()
         if not item:
@@ -595,15 +629,8 @@ class FreqVisualizer(QWidget):
 
         self._animating = True
         try:
-            conf = self.mol.GetConformer()
             # Vectorized position update: Coords + Mode * sin(phase) * Amplitude
-            new_pos = self.rest_coords + mode * factor
-            conf.SetPositions(new_pos)
-
-            if self.context:
-                self.context.draw_molecule_3d(self.mol)
-            elif hasattr(self.mw, "view_3d_manager"):
-                self.mw.view_3d_manager.draw_molecule_3d(self.mol)
+            self._draw_frame(self.rest_coords + mode * factor)
 
             # NOTE: redundant vector removal removed. draw_molecule_3d already calls plotter.clear().
             # If we wanted to show vectors, we would call add_arrows here without extra renders.
@@ -694,20 +721,10 @@ class FreqVisualizer(QWidget):
                 factor = np.sin(phase) * scale
 
                 # Vectorized displacement
-                conf = self.mol.GetConformer()
-                new_pos = self.rest_coords + mode * factor
-                conf.SetPositions(new_pos)
-
-                if self.context:
-                    self.context.draw_molecule_3d(self.mol)
-                    QApplication.processEvents()
-                elif hasattr(self.mw, "view_3d_manager") and hasattr(
-                    self.mw.view_3d_manager, "draw_molecule_3d"
-                ):
-                    self.mw.view_3d_manager.draw_molecule_3d(self.mol)
-                    QApplication.processEvents()
+                self._draw_frame(self.rest_coords + mode * factor)
+                QApplication.processEvents()
                 if self._gif_stopped or self._document_changed():
-                    return  # closed meanwhile; cleanup() restored the structure
+                    return  # closed meanwhile
                 time.sleep(0.05)  # Allow render to catch up
 
                 if hasattr(self.mw, "view_3d_manager") and hasattr(
@@ -783,10 +800,6 @@ class FreqVisualizer(QWidget):
             btn_play = getattr(self, "btn_play", None)
             if btn_play is not None:
                 btn_play.setText("Play")
-            # Restore model coordinates without adding vectors or rendering
-            # into a window that may be in the middle of teardown.
-            self.mol.GetConformer().SetPositions(self.base_coords)
-
             if (
                 hasattr(self.mw, "view_3d_manager")
                 and hasattr(self.mw.view_3d_manager, "plotter")
@@ -823,18 +836,7 @@ class FreqVisualizer(QWidget):
 
     def hideEvent(self, event):
         self.cleanup()
-        # cleanup() restores the coordinates but cannot render; show the
-        # restored structure instead of leaving a displaced frame on screen.
-        try:
-            if self._can_redraw():
-                if self.context:
-                    self.context.draw_molecule_3d(self.mol)
-                elif hasattr(self.mw, "view_3d_manager") and hasattr(
-                    self.mw.view_3d_manager, "draw_molecule_3d"
-                ):
-                    self.mw.view_3d_manager.draw_molecule_3d(self.mol)
-        except Exception as _e:  # noqa: BLE001 -- Qt event handler: an escaping exception aborts the host app (PySide6)
-            logger.warning("redraw after hiding skipped: %s", _e)
+        self.restore_view()  # cleanup() cannot render
         super().hideEvent(event)
 
 
