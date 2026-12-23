@@ -113,6 +113,14 @@ def _same_value(kind, wanted, got):
     return str(wanted) == str(got)
 
 
+def _offer_charge(combo, value):
+    """Add a stored charge that the list does not offer, as Auto Detect does."""
+    with contextlib.suppress(TypeError, ValueError):
+        text = str(int(value))
+        if combo.findText(text) == -1:
+            combo.addItem(text)
+
+
 def _write_fields(calc_tab, values):
     """Apply every known key present in values; a malformed stored value
     is logged and skipped instead of aborting the whole restore.
@@ -127,6 +135,8 @@ def _write_fields(calc_tab, values):
         if key not in values:
             continue
         widget = getattr(calc_tab, attr)
+        if key == "charge":
+            _offer_charge(widget, values[key])
         try:
             _SETTERS[kind](widget, values[key])
         except (TypeError, ValueError, OverflowError) as exc:
@@ -153,6 +163,46 @@ def _mismatch_message(mismatches, source):
 
 def _defaults_path():
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.json")
+
+
+def _project_path(context):
+    mw = context.get_main_window()
+    return getattr(getattr(mw, "init_manager", None), "current_file_path", None)
+
+
+def follow_save_as(context, settings):
+    """Keep a relative result history right when this save is a Save As.
+
+    The host sets the new path only after the save handlers, so the file just
+    written counts from the old folder: correct the settings and ask to save again."""
+    old_path = _project_path(context)
+    history = settings.get("calc_history") or []
+    if not old_path or all(os.path.isabs(str(h)) for h in history):
+        return
+
+    def rebase():
+        new_path = _project_path(context)
+        old_dir = os.path.dirname(os.path.abspath(old_path))
+        new_dir = os.path.dirname(os.path.abspath(new_path or old_path))
+        # another list: a project was opened right after the save
+        if new_dir == old_dir or settings.get("calc_history") is not history:
+            return
+        rebased = []
+        for entry in history:
+            full = os.path.normpath(os.path.join(old_dir, str(entry)))
+            try:
+                rebased.append(os.path.relpath(full, new_dir))
+            except ValueError:  # another drive on Windows
+                rebased.append(full)
+        settings["calc_history"] = rebased
+        context.mark_project_modified()
+        context.show_status_message(
+            "The project is in another folder now. Save it once more to keep "
+            "the links to its PySCF results.",
+            10000,
+        )
+
+    QTimer.singleShot(0, rebase)
 
 
 class PySCFDialog(QDialog):
@@ -369,8 +419,6 @@ class PySCFDialog(QDialog):
             # would silently be reused (without re-prompting the user) if a
             # Scan job type is selected again after File -> New.
             self.calc_tab.scan_params = None
-            if getattr(self.calc_tab, "btn_scan_config", None) is not None:
-                self.calc_tab.btn_scan_config.hide()
 
         self._clear_vis_tab_state()
 
@@ -385,6 +433,8 @@ class PySCFDialog(QDialog):
 
         # Reset Defaults
         self.apply_defaults()
+        if getattr(self, "calc_tab", None) is not None:
+            self.calc_tab.update_options()
 
         if getattr(self, "vis_tab", None) is not None:
             self.vis_tab.lbl_struct_source.setText("")
@@ -562,6 +612,8 @@ class PySCFDialog(QDialog):
                 self.log(f"Auto-loading latest result: {last_path}")
                 if getattr(self, "vis_tab", None) is not None:
                     QTimer.singleShot(200, lambda: self._auto_load(last_path))
+            else:
+                self.log(f"WARNING: the latest result was not found: {last_path}")
 
     def _auto_load(self, path):
         """Load the opened project's latest result, once the result load or
@@ -577,7 +629,12 @@ class PySCFDialog(QDialog):
         # Syncs UI to self.settings for saving project
         if getattr(self, "settings_pending", False) is True:
             return  # the controls still show the previous project
-        if getattr(self, "calc_tab", None) is not None:
+        # A closed dialog stored its controls when it closed, without the
+        # charge and spin that the next one is to detect.
+        if (
+            getattr(self, "calc_tab", None) is not None
+            and getattr(self, "closing", False) is not True
+        ):
             self.settings.update(_read_fields(self.calc_tab))
             self.settings["auto_method_from"] = self.calc_tab.auto_method_from
             self.settings["out_dir"] = self.calc_tab.out_dir_edit.text()

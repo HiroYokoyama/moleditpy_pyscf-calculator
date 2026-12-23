@@ -73,6 +73,9 @@ class _Field:
     currentText = text = value = isChecked = get
     setCurrentText = setText = setValue = setChecked = set
 
+    def findText(self, _text):
+        return 0  # offers everything
+
 
 class _Worker:
     def __init__(self, running=True):
@@ -150,6 +153,7 @@ def host(plugin, monkeypatch, tmp_path):
             setattr(tab, attr, _Field(default))
         tab.out_dir_edit = _Field("results")
         tab.scan_params = tab.worker = None
+        tab.update_options = MagicMock()
         tab.lines = []
         tab.log = tab.lines.append
         tab.context, tab.parent_dialog = ctx, dlg

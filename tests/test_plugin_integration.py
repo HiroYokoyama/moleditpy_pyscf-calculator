@@ -154,6 +154,7 @@ _INIT_MODULE_NAME = "pyscf_calculator_integration_under_test"
 _mock_gui_module = types.ModuleType(f"{_INIT_MODULE_NAME}.gui")
 _MockPySCFDialog = MagicMock(name="PySCFDialog")
 _mock_gui_module.PySCFDialog = _MockPySCFDialog
+_mock_gui_module.follow_save_as = lambda context, settings: None
 sys.modules["pyscf_calculator.gui"] = _mock_gui_module
 sys.modules[f"{_INIT_MODULE_NAME}.gui"] = _mock_gui_module
 

@@ -18,15 +18,18 @@ logger = logging.getLogger(__name__)
 # SCF step can take minutes, so this cannot cover every case.
 _QUIT_WAIT_S = 5.0
 _guarded = weakref.WeakSet()
+_quit_app = None  # the application whose aboutToQuit this module follows
 _outlasting = []  # keeps these threads from being garbage collected
 
 
 def guard_quit(worker):
     """Quitting the application while worker runs stops it instead of
     destroying a running QThread, which aborts the process."""
+    global _quit_app
     app = QCoreApplication.instance()
-    if app is not None and not app.property("_pyscf_quit_guard"):
-        app.setProperty("_pyscf_quit_guard", True)
+    # Per module: a reloaded plugin has its own workers to stop.
+    if app is not None and app is not _quit_app:
+        _quit_app = app
         app.aboutToQuit.connect(_stop_workers)
     _guarded.add(worker)
 
