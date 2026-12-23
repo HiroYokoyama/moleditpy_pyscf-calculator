@@ -208,7 +208,7 @@ class VisTab(QWidget):
         self.iso_spin.setDecimals(4)
         self.iso_spin.setSingleStep(0.001)
         self.iso_spin.setValue(0.04)
-        self.iso_spin.valueChanged.connect(self.update_visualization)
+        self.iso_spin.valueChanged.connect(self._redraw_surface)
         iso_layout.addWidget(self.iso_spin)
         v_layout.addLayout(iso_layout)
 
@@ -231,7 +231,7 @@ class VisTab(QWidget):
         self.op_slider = QSlider(Qt.Orientation.Horizontal)
         self.op_slider.setRange(0, 100)
         self.op_slider.setValue(40)
-        self.op_slider.valueChanged.connect(self.update_visualization)
+        self.op_slider.valueChanged.connect(self._redraw_surface)
         op_layout.addWidget(self.op_slider)
         v_layout.addLayout(op_layout)
 
@@ -248,7 +248,7 @@ class VisTab(QWidget):
         self.m_iso_spin.setDecimals(4)
         self.m_iso_spin.setSingleStep(0.001)
         self.m_iso_spin.setValue(0.004)
-        self.m_iso_spin.valueChanged.connect(self.update_mapped_vis)
+        self.m_iso_spin.valueChanged.connect(self._redraw_surface)
         m_iso_layout.addWidget(self.m_iso_spin)
         m_layout.addLayout(m_iso_layout)
 
@@ -261,7 +261,7 @@ class VisTab(QWidget):
         self.m_min_spin.setDecimals(4)
         self.m_min_spin.setSingleStep(0.001)
         self.m_min_spin.setValue(-0.05)
-        self.m_min_spin.valueChanged.connect(self.update_mapped_vis)
+        self.m_min_spin.valueChanged.connect(self._redraw_surface)
         range_layout.addWidget(self.m_min_spin)
 
         self.m_max_spin = QDoubleSpinBox()
@@ -269,7 +269,7 @@ class VisTab(QWidget):
         self.m_max_spin.setDecimals(4)
         self.m_max_spin.setSingleStep(0.001)
         self.m_max_spin.setValue(0.05)
-        self.m_max_spin.valueChanged.connect(self.update_mapped_vis)
+        self.m_max_spin.valueChanged.connect(self._redraw_surface)
         range_layout.addWidget(self.m_max_spin)
 
         self.btn_fit_range = QPushButton("Fit")
@@ -298,7 +298,7 @@ class VisTab(QWidget):
             ]
         )
         self.cmap_combo.setCurrentText("jet_r")
-        self.cmap_combo.currentTextChanged.connect(self.update_mapped_vis)
+        self.cmap_combo.currentTextChanged.connect(self._redraw_surface)
         cmap_layout.addWidget(self.cmap_combo)
         m_layout.addLayout(cmap_layout)
 
@@ -308,7 +308,7 @@ class VisTab(QWidget):
         self.m_op_slider = QSlider(Qt.Orientation.Horizontal)
         self.m_op_slider.setRange(0, 100)
         self.m_op_slider.setValue(40)
-        self.m_op_slider.valueChanged.connect(self.update_mapped_vis)
+        self.m_op_slider.valueChanged.connect(self._redraw_surface)
         m_op_layout.addWidget(self.m_op_slider)
         m_layout.addLayout(m_op_layout)
 
@@ -456,9 +456,8 @@ class VisTab(QWidget):
 
         if not ScanResultDialog:
             raise RuntimeError("ScanResultDialog not available")
-        # The frequency window animates the molecule object the scan viewer
-        # is about to replace: close it first, while its molecule is still
-        # the document's, so that it can put the geometry back.
+        # Close the frequency window while its molecule is still the
+        # document's, so that it can show the molecule's own geometry again.
         self.close_freq_window()
         old_dialog = getattr(self, "scan_dlg", None)
         if old_dialog is not None:
@@ -608,7 +607,7 @@ class VisTab(QWidget):
         d = self.last_out_dir
         cubes = []
         if d and os.path.exists(d):
-            cubes = glob.glob(os.path.join(d, "*.cube"))
+            cubes = glob.glob(os.path.join(glob.escape(d), "*.cube"))
             cubes.sort()
             for c in cubes:
                 name = os.path.basename(c)
@@ -1261,7 +1260,7 @@ class VisTab(QWidget):
             d = os.path.dirname(self.chkfile_path)
 
         if d and os.path.exists(d):
-            cubes = glob.glob(os.path.join(d, "*.cube"))
+            cubes = glob.glob(os.path.join(glob.escape(d), "*.cube"))
             cubes.sort()
 
             last_item = None
@@ -1321,7 +1320,7 @@ class VisTab(QWidget):
                 self, "_selected_path", None
             ):
                 if not self._visualization_shown():
-                    self.update_visualization()
+                    self._redraw_surface()
                 return
             self.on_file_selected(item)
         except Exception as e:  # noqa: BLE001 -- Qt slot: an escaping exception aborts the host app (PySide6)
@@ -1376,6 +1375,15 @@ class VisTab(QWidget):
         if note:
             self.log(f"WARNING: {note}")
             self.context.show_status_message(note, 8000)
+
+    @Slot()
+    def _redraw_surface(self):
+        """Redraw; a surface that was gone may no longer fit the molecule."""
+        shown = self._visualization_shown()
+        self.update_visualization()
+        if not shown and self._visualization_shown():
+            mapped = self.mode == "mapped"
+            self._warn_if_moved(self.mapped_visualizer if mapped else self.visualizer)
 
     def switch_to_standard_mode(self, path):
         self.mode = "standard"
@@ -1523,7 +1531,7 @@ class VisTab(QWidget):
         iso = self.m_iso_spin.value()
         p_min, p_max = self.mapped_visualizer.get_mapped_range(iso)
         self._set_mapped_range(*self._symmetric_range(p_min, p_max))
-        self.update_mapped_vis()
+        self._redraw_surface()
 
     def choose_color(self, mode):
         c = QColorDialog.getColor()
@@ -1539,7 +1547,7 @@ class VisTab(QWidget):
                 self.btn_color_n.setStyleSheet(
                     f"background-color: {name}; color: white;"
                 )
-            self.update_visualization()
+            self._redraw_surface()
 
     def clear_3d_actors(self):
         try:
@@ -1558,6 +1566,8 @@ class VisTab(QWidget):
 
         if self.freq_vis:
             _teardown(self.freq_vis.cleanup, "freq_vis.cleanup")
+            if not self.parent_dialog.closing:
+                _teardown(self.freq_vis.restore_view, "freq_vis.restore_view")
 
     def load_optimized_geometry(self):
         if self.optimized_xyz:
@@ -1569,8 +1579,8 @@ class VisTab(QWidget):
 
     def update_geometry(self, xyz):
         self.clear_3d_actors()
-        # The frequency window animates the old molecule object: close it
-        # (dock included), not just drop the visualizer reference.
+        # The frequency window belongs to the old molecule: close it (dock
+        # included), not just drop the visualizer reference.
         self.close_freq_window()
         update_molecule_from_xyz(self.context, xyz)
         eam = getattr(self.context.get_main_window(), "edit_actions_manager", None)

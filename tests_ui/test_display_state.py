@@ -45,6 +45,20 @@ def _p_orbital_cube(path, n=21, origin=-4.0, step=0.4):
     return path
 
 
+def _select(tab, path):
+    from PySide6.QtWidgets import QListWidgetItem
+
+    item = QListWidgetItem(path.name)
+    item.setToolTip(str(path))
+    tab.file_list.addItem(item)
+    tab.file_list.setCurrentItem(item)
+    return item
+
+
+def _atom(plugin, z):
+    return plugin("utils").mol_from_xyz_block(f"1\nx\nO 0 0 {z}")
+
+
 def test_reclick_redraws_after_a_mode_was_selected(
     plugin, context, dialog, app, tmp_path, plotter
 ):
@@ -66,6 +80,79 @@ def test_reclick_redraws_after_a_mode_was_selected(
     assert "pyscf_iso_p" in plotter.actors
 
 
+def test_cube_over_a_playing_mode_redraws_the_equilibrium_atoms(
+    plugin, context, dialog, app, tmp_path, plotter, monkeypatch
+):
+    tab = dialog.vis_tab
+    mol = context.current_molecule
+    vis = _open_frequency_dock(plugin, context, tab)
+    vis.list_freq.setCurrentItem(vis.list_freq.topLevelItem(0))
+    vis.toggle_play()
+    vis.animate_frame()
+    events = []
+    context.draw_molecule_3d.side_effect = lambda m: events.append(m)
+    cls = plugin("vis").CubeVisualizer
+    draw_iso = cls.update_iso
+    monkeypatch.setattr(
+        cls, "update_iso", lambda *a: (events.append("surface"), draw_iso(*a))
+    )
+    _select(tab, _p_orbital_cube(tmp_path / "005_HOMO.cube"))
+    assert not vis.is_playing
+    assert events == [mol, "surface"]
+    assert "pyscf_iso_p" in plotter.actors
+    dialog.closing = True
+    tab.clear_3d_actors()  # no redraw while the dialog closes
+    assert len(events) == 2
+    dialog.closing = False
+
+
+@pytest.mark.parametrize("how", ["click", "isovalue"])
+def test_surface_brought_back_over_moved_atoms_is_reported(
+    plugin, context, dialog, app, tmp_path, plotter, how
+):
+    tab = dialog.vis_tab
+    context.current_molecule = _atom(plugin, 0.0)
+    logs = []
+    tab.log = logs.append
+    item = _select(tab, _p_orbital_cube(tmp_path / "005_HOMO.cube"))
+    tab.iso_spin.setValue(0.05)
+    assert not [line for line in logs if "this surface" in line]
+    context.current_molecule = _atom(plugin, 0.8)
+    plotter.clear()  # what the host's redraw does
+    if how == "click":
+        tab.file_list.itemClicked.emit(item)
+    else:
+        tab.iso_spin.setValue(0.06)
+    assert "pyscf_iso_p" in plotter.actors
+    tab.op_slider.setValue(70)  # reported once, not for every redraw
+    assert len([line for line in logs if "this surface" in line]) == 1
+
+
+def test_cubes_in_a_folder_with_brackets_are_found(
+    plugin, context, dialog, app, tmp_path, plotter, monkeypatch
+):
+    tab = dialog.vis_tab
+    folder = tmp_path / "[Ru(bpy)3]"
+    folder.mkdir()
+    path = _p_orbital_cube(folder / "005_HOMO.cube")
+    tab.on_load_finished({"out_dir": str(folder)})
+    assert tab.file_list.count() == 1
+    tab.on_prop_results({"files": [str(path)]})
+    assert tab.file_list.count() == 1 and "pyscf_iso_p" in plotter.actors
+
+    diagram = plugin("energy_diag")
+    monkeypatch.setattr(
+        diagram.QMessageBox, "question", lambda *a: pytest.fail("cube not found")
+    )
+    loaded = []
+    monkeypatch.setattr(tab, "load_file_by_path", loaded.append)
+    data = {"type": "RHF", "energies": [-1.0, 0.1], "occupations": [2, 0]}
+    dlg = diagram.EnergyDiagramDialog(data, parent=tab, result_dir=str(folder))
+    dlg.try_load_cube(4, "HOMO")
+    assert loaded == [str(path)]
+    dlg.close()
+
+
 def test_scan_folder_closes_an_animating_frequency_window(
     plugin, context, dialog, app, tmp_path
 ):
@@ -83,7 +170,8 @@ def test_scan_folder_closes_an_animating_frequency_window(
     vis.list_freq.setCurrentItem(vis.list_freq.topLevelItem(0))
     vis.toggle_play()
     vis.animate_frame()
-    assert not np.allclose(old.GetConformer().GetPositions(), base)
+    drawn = context.draw_molecule_3d.call_args[0][0]
+    assert not np.allclose(drawn.GetConformer().GetPositions(), base)
 
     tab.load_result_folder(str(tmp_path))
     app.processEvents()

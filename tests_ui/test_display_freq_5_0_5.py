@@ -130,8 +130,67 @@ def test_matching_atoms_still_animate(plugin, context, app):
     vis.toggle_play()
     assert vis.is_playing
     vis.animate_frame()
-    assert not np.allclose(mol.GetConformer().GetPositions(), vis.rest_coords)
+    frame = context.draw_molecule_3d.call_args[0][0]
+    assert not np.allclose(frame.GetConformer().GetPositions(), vis.rest_coords)
     vis.cleanup()
+
+
+# --- the document's molecule belongs to the user ----------------------------------------
+
+
+def test_playing_leaves_the_document_alone(plugin, context, app, tmp_path, monkeypatch):
+    mod = plugin("freq_vis")
+    mol = _mol()
+    editor = mol.GetConformer().GetPositions().copy()
+    cache = []
+    context.get_main_window().set_3d_atom_positions = cache.append
+    vis = _vis(plugin, context, mol)
+    seen = []
+    context.draw_molecule_3d.side_effect = lambda m: seen.append(
+        (m.GetConformer().GetPositions(), mol.GetConformer().GetPositions())
+    )
+    vis.list_freq.setCurrentItem(vis.list_freq.topLevelItem(1))
+    vis.toggle_play()
+    for _ in range(5):
+        vis.animate_frame()
+    vis.toggle_play()
+    monkeypatch.setattr(mod.QDialog, "exec", lambda self: mod.QDialog.DialogCode.Accepted)
+    monkeypatch.setattr(
+        mod.QFileDialog, "getSaveFileName", lambda *a: (str(tmp_path / "x.gif"), "")
+    )
+    monkeypatch.setattr(mod.QMessageBox, "warning", lambda *a: None)
+    vis.save_as_gif()
+    assert len(seen) > 20
+    assert max(np.abs(frame - editor).max() for frame, _ in seen) > 0.3
+    for _, document in seen:
+        np.testing.assert_array_equal(document, editor)
+    # the host writes its position cache into the document after a drag
+    assert len(cache) == len(seen)
+    np.testing.assert_array_equal(cache, [editor] * len(cache))
+
+
+def test_moving_atoms_stops_the_animation_and_shows_the_edit(plugin, context, app):
+    from rdkit import Chem
+
+    mol = _mol()
+    vis, dock = _docked(plugin, context, app, mol)
+    before = Chem.Mol(mol)
+    mol.GetConformer().SetAtomPosition(1, (0.0, 1.5, -0.9))
+    edited = mol.GetConformer().GetPositions().copy()
+    context.draw_molecule_3d.reset_mock()
+    vis.animate_frame()
+    assert not vis.is_playing and vis.btn_play.text() == "Play"
+    context.draw_molecule_3d.assert_called_once_with(mol)
+    vis.toggle_play()  # may be started again
+    vis.animate_frame()
+    assert vis.is_playing
+    context.current_molecule = before  # undo of the edit
+    vis.animate_frame()
+    assert vis.is_playing and vis.lbl_detached.isHidden()
+    vis.select_none()
+    assert context.draw_molecule_3d.call_args[0][0] is before
+    dock.close()
+    np.testing.assert_array_equal(mol.GetConformer().GetPositions(), edited)
 
 
 # --- 4. closing the dock redraws the restored structure -------------------------------
@@ -222,8 +281,9 @@ def test_harmless_edits_keep_the_animation(plugin, context, app):
     context.draw_molecule_3d.reset_mock()
     vis.animate_frame()
     assert vis.is_playing and vis.lbl_detached.isHidden()
-    context.draw_molecule_3d.assert_called_once_with(copy)
+    context.draw_molecule_3d.assert_called_once()
     dock.close()
+    assert context.draw_molecule_3d.call_args[0][0] is copy
     np.testing.assert_allclose(copy.GetConformer().GetPositions(), vis.base_coords)
 
 

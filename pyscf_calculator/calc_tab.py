@@ -746,8 +746,8 @@ class CalcTab(QWidget):
             self.log(f"Error creating output directory: {e}")
             return
 
-        # The frequency viewer moves the editor's atoms (selected mode, animation
-        # frames); closing it puts the editor geometry back before it is read.
+        # The frequency viewer may show another geometry (selected mode, animation
+        # frame); closing it shows the one that is submitted.
         closed_freq_viewer = vis is not None and getattr(vis, "freq_vis", None) is not None
         if closed_freq_viewer:
             vis.close_freq_window()

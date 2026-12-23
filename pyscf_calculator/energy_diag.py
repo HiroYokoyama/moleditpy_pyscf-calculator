@@ -333,7 +333,7 @@ class EnergyDiagramDialog(QDialog):
             # patterns.append(f"{index}_*.cube")
 
         for p in patterns:
-            full_p = os.path.join(self.result_dir, p)
+            full_p = os.path.join(glob.escape(self.result_dir), p)
             files = glob.glob(full_p)
             if files:
                 break

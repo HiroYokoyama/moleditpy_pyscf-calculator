@@ -299,6 +299,8 @@ _mod = _load_freq_vis_mod()
 FreqVisualizer = _mod.FreqVisualizer
 SpectrumDialog = _mod.SpectrumDialog
 SpectrumWidget = _mod.SpectrumWidget
+# Chem.Mol(mol) of a mock molecule: one fixed "copy" per molecule
+_mod.Chem = types.SimpleNamespace(Mol=lambda mol: mol.frame_copy)
 
 
 # ---------------------------------------------------------------------------
@@ -530,13 +532,13 @@ class TestSelectNone(unittest.TestCase):
         fv = _make_fv()
         fv.is_playing = False
         with (
-            patch.object(fv, "reset_geometry") as reset_m,
+            patch.object(fv, "restore_view") as restore_m,
             patch.object(fv, "update_vectors") as upd_m,
         ):
             fv.select_none()
         fv.list_freq.clearSelection.assert_called_once()
         fv.list_freq.setCurrentItem.assert_called_once_with(None)
-        reset_m.assert_called_once()
+        restore_m.assert_called_once()
         upd_m.assert_called_once()
 
     def test_stops_animation_if_playing(self):
@@ -651,7 +653,7 @@ class TestResetGeometry(unittest.TestCase):
         ctx.current_molecule = fv.mol
         fv.is_playing = True  # avoid recursive update_vectors call
         fv.reset_geometry()
-        ctx.draw_molecule_3d.assert_called_once_with(fv.mol)
+        ctx.draw_molecule_3d.assert_called_once_with(fv.mol.frame_copy)
 
     def test_uses_view_3d_manager_when_no_context(self):
         vm = types.SimpleNamespace(draw_molecule_3d=MagicMock())
@@ -659,7 +661,7 @@ class TestResetGeometry(unittest.TestCase):
         fv = _make_fv(mw=mw, context=None)
         fv.is_playing = True
         fv.reset_geometry()
-        vm.draw_molecule_3d.assert_called_once_with(fv.mol)
+        vm.draw_molecule_3d.assert_called_once_with(fv.mol.frame_copy)
 
     def test_calls_update_vectors_when_not_playing(self):
         fv = _make_fv()
@@ -790,7 +792,8 @@ class TestAnimateFrame(unittest.TestCase):
         fv.spin_amp.value.return_value = 1.0
         fv.animate_frame()
         self.assertEqual(fv.animation_step, 1)
-        ctx.draw_molecule_3d.assert_called_once_with(fv.mol)
+        ctx.draw_molecule_3d.assert_called_once_with(fv.mol.frame_copy)
+        fv.mol.GetConformer().SetPositions.assert_not_called()
         self.assertFalse(fv._animating)
 
     def test_caches_index_when_missing(self):
@@ -968,7 +971,6 @@ class TestSaveAsGifFullPath(unittest.TestCase):
 
     def test_closing_during_the_export_stops_it(self):
         fv, plotter = self._fv_ready()
-        fv.base_coords = np.full((2, 3), 7.0)
         fv.timer = MagicMock()
         self.assertEqual(fv.is_playing, False)
         fv.is_playing = True
@@ -983,8 +985,7 @@ class TestSaveAsGifFullPath(unittest.TestCase):
         plotter.screenshot.assert_not_called()
         self.assertFalse(fv.is_playing)
         self.assertFalse(fv._gif_saving)
-        last = conf.SetPositions.call_args[0][0]
-        np.testing.assert_array_equal(last, fv.base_coords)
+        conf.SetPositions.assert_not_called()
 
     def test_a_60_fps_animation_exports_a_delay_viewers_honour(self):
         # below 20 ms a GIF plays at about 10 FPS

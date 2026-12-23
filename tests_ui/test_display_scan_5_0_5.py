@@ -121,6 +121,85 @@ def test_dynamic_bonds_off_puts_base_mol_back_in_document(make_dialog):
     assert np.allclose(fake.current_molecule.GetConformer().GetPositions(), _coords(fr[2]))
 
 
+# another molecule in the document -----------------------------------------
+
+
+def _other(smiles_xyz="2\nother\nH 0 0 0\nH 0 0 0.74"):
+    from rdkit import Chem
+
+    return Chem.MolFromXYZBlock(smiles_xyz + "\n")
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("other", [_other, lambda: None])
+def test_replaced_molecule_ends_the_scan_view(make_dialog, dynamic, other):
+    fake = Ctx()
+    dlg = make_dialog(context=fake)
+    dlg.chk_dynamic_bonds.setChecked(dynamic)
+    dlg.toggle_play()
+    dlg.next_frame_auto()
+    assert dlg.is_playing and dlg.lbl_detached.isHidden()
+    new = other()
+    fake.current_molecule = new
+    fake.drawn.clear()
+    dlg.next_frame_auto()
+    dlg.set_frame(0)
+    assert fake.current_molecule is new and not fake.drawn
+    assert not dlg.is_playing and not dlg.timer.isActive()
+    assert not dlg.lbl_detached.isHidden() and not dlg.btn_gif.isEnabled()
+    assert dlg.lbl_frame.text() == "Step: 1"  # the plot still works
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_view_and_document_agree_after_undo(make_dialog, dynamic):
+    from rdkit import Chem
+
+    fr = _frames()
+    fake = Ctx()
+    dlg = make_dialog(context=fake)
+    dlg.chk_dynamic_bonds.setChecked(dynamic)
+    dlg.set_frame(1)
+    fake.current_molecule = Chem.Mol(fake.current_molecule)  # what undo puts there
+    dlg.set_frame(2)
+    assert dlg.lbl_detached.isHidden()
+    np.testing.assert_allclose(
+        fake.current_molecule.GetConformer().GetPositions(), _coords(fr[2])
+    )
+    if not dynamic:
+        np.testing.assert_allclose(fake.drawn[-1], _coords(fr[2]))
+
+
+@pytest.mark.parametrize("auto_loaded", [False, True])
+@pytest.mark.parametrize("starts_at_editor_geometry", [False, True])
+def test_undo_brings_the_molecule_before_the_scan_back(
+    make_dialog, auto_loaded, starts_at_editor_geometry
+):
+    import types
+
+    from rdkit import Chem
+
+    fr = _frames()
+    old = Chem.MolFromXYZBlock((fr[0] if starts_at_editor_geometry else fr[2]) + "\n")
+    fake = Ctx(old)
+    stack = []
+
+    def push():
+        state = fake.current_molecule.GetConformer().GetPositions().round(6).tolist()
+        if not stack or stack[-1] != state:  # as the host does
+            stack.append(state)
+
+    push()
+    eam = types.SimpleNamespace(push_undo_state=push, undo_stack=stack)
+    fake.get_main_window = lambda: types.SimpleNamespace(edit_actions_manager=eam)
+    dlg = make_dialog(context=fake, update_structure=not auto_loaded)
+    if auto_loaded:
+        assert len(stack) == 1
+    for i in (0, 1, 2, 0):
+        dlg.set_frame(i)
+    assert len(stack) == 2
+    np.testing.assert_allclose(stack[0], old.GetConformer().GetPositions())
+
+
 # 3. base molecule keeps the document's charge / radicals -----------------
 
 
