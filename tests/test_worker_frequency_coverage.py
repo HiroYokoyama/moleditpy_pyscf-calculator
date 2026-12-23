@@ -257,7 +257,8 @@ class TestFrequencySolventSkip(unittest.TestCase):
             _base_config(extra={"solvent": "Water"}), FakeMF(), thermo_mock
         )
         w.finished_signal.emit.assert_called_once()
-        w.error_signal.emit.assert_not_called()
+        self.assertIn("mo_energy", results)
+        self.assertIn("Hessian: Numerical", w.error_signal.emit.call_args[0][0])
         self.assertNotIn("freq_data", results or {})
         all_logs = " ".join(str(c) for c in w.log_signal.emit.call_args_list)
         self.assertIn("Solvent Not Supported", all_logs)
@@ -346,7 +347,7 @@ class TestBrokenSolventHessianSkipsCleanly(unittest.TestCase):
             fake_mf,
             _make_thermo_mock([100.0]),
         )
-        w.error_signal.emit.assert_not_called()
+        w.error_signal.emit.assert_called_once()
         self.assertNotIn("freq_data", results)
         logs = " ".join(str(c) for c in w.log_signal.emit.call_args_list)
         self.assertIn("Hessian: Numerical", logs)
@@ -383,6 +384,11 @@ class TestImaginaryModeCheck(unittest.TestCase):
         self.assertEqual(n, 0)
         self.assertIn("consistent with a minimum", logs)
         self.assertIn("numerical noise", logs)
+        self.assertIn("leave out the 1 imaginary", logs)
+
+    def test_real_modes_have_no_thermochemistry_note(self):
+        _n, logs = self._check([15.0, 1600.0], "Frequency")
+        self.assertNotIn("leave out", logs)
 
     def test_noise_ends_at_20_wavenumbers(self):
         n, logs = self._check([-19.0, 1600.0], "Frequency")
@@ -406,10 +412,89 @@ class TestFrequencyHessianFailure(unittest.TestCase):
         fake_mf._hessian_obj.kernel.side_effect = RuntimeError("hessian blew up")
         w, results, _out_dir = _run(_base_config(), fake_mf)
         w.finished_signal.emit.assert_called_once()
-        w.error_signal.emit.assert_not_called()
+        w.error_signal.emit.assert_called_once()
+        self.assertIn("hessian blew up", w.error_signal.emit.call_args[0][0])
         all_logs = " ".join(str(c) for c in w.log_signal.emit.call_args_list)
         self.assertIn("Frequency analysis failed", all_logs)
         self.assertNotIn("freq_data", results or {})
+        self.assertIn("mo_energy", results)  # the SCF result is kept
+
+    def test_missing_analytic_hessian_points_to_the_numerical_one(self):
+        """ROHF/ROKS with the default Hessian looked like a finished job."""
+        fake_mf = FakeMF()
+        fake_mf._hessian_obj.kernel.side_effect = NotImplementedError("Hessian")
+        w, _results, _out_dir = _run(_base_config(), fake_mf)
+        message = w.error_signal.emit.call_args[0][0]
+        self.assertIn("Hessian: Numerical", message)
+        self.assertIn("No frequencies or thermochemistry", message)
+
+
+class PointGroupSymmetryError(RuntimeError):
+    """Same name as PySCF's."""
+
+
+class TestStationarityWithoutAGradient(unittest.TestCase):
+    def _worker(self):
+        return _make_worker(_base_config())
+
+    def _logs(self, w):
+        return " ".join(str(c) for c in w.log_signal.emit.call_args_list)
+
+    def test_failed_gradient_is_not_a_minimum(self):
+        """It counted as stationary, and the log confirmed a minimum."""
+        w = self._worker()
+        mf = MagicMock()
+        mf.nuc_grad_method.return_value.kernel.side_effect = RuntimeError("no gradient")
+        stationary = w._check_stationary(mf)
+        self.assertIsNone(stationary)
+        w._report_imaginary_modes([1500.0, 3000.0], "Frequency", stationary)
+        self.assertIn("no gradient", self._logs(w))
+        self.assertIn("not known", self._logs(w))
+        self.assertNotIn("consistent with", self._logs(w))
+
+    def test_gradient_that_pyscf_refuses_for_the_point_group(self):
+        """CH4 with symmetry: PySCF cannot symmetrize a gradient in Td."""
+        w = self._worker()
+        mf, mf_c1 = MagicMock(), MagicMock()
+        mf.nuc_grad_method.return_value.kernel.side_effect = PointGroupSymmetryError("Td")
+        mf_c1.nuc_grad_method.return_value.kernel.return_value = np.full((5, 3), 0.05)
+        w._without_symmetry = MagicMock(return_value=(mf_c1, MagicMock()))
+        self.assertIs(w._check_stationary(mf), False)
+        self.assertIn("not a stationary point", self._logs(w).replace('"\n"', ""))
+
+
+class TestThermochemistry(unittest.TestCase):
+    def test_symmetry_number_is_counted_by_the_plugin(self):
+        """PySCF's own count raises for Th; it is replaced only for the call."""
+        thermo = types.ModuleType("pyscf.hessian.thermo")
+
+        def refuses(_mol):
+            raise RuntimeError("symmetry group: Th")
+
+        thermo.rotational_symmetry_number = refuses
+        thermo.thermo = lambda mf, freq, temperature, pressure: {
+            "sym_number": (thermo.rotational_symmetry_number(mf.mol), ""),
+            "T": temperature,
+            "P": pressure,
+        }
+        mf = MagicMock()
+        mf.mol.atom_coords.return_value = np.array(
+            [[0, 0, 0.2], [0, 1.43, -0.9], [0, -1.43, -0.9]]
+        )
+        mf.mol.atom_mass_list.return_value = np.array([16.0, 1.0, 1.0])
+        mf.mol.atom_pure_symbol = lambda i: "OHH"[i]
+        w = _make_worker(_base_config(extra={"temperature": 400, "pressure": 5e4}))
+        hessian = types.ModuleType("pyscf.hessian")
+        hessian.thermo = thermo
+        with patch.dict(
+            sys.modules, {"pyscf.hessian": hessian, "pyscf.hessian.thermo": thermo}
+        ):
+            data = w._thermochemistry(mf, np.array([0.01]))
+        self.assertEqual(data, {"sym_number": (2, ""), "T": 400.0, "P": 5e4})
+        self.assertIs(thermo.rotational_symmetry_number, refuses)
+        log = str(w.log_signal.emit.call_args_list)
+        self.assertIn("Rotational symmetry number: 2", log)
+        self.assertIn("0.02 Bohr", log)
 
 
 class TestFrequencyJsonSaveFailure(unittest.TestCase):

@@ -168,6 +168,7 @@ def _make_rd_stub(n_atoms=2, rd_mol_none=False):
     pos.x, pos.y, pos.z = 0.0, 0.0, 0.74
     conf.GetAtomPosition.return_value = pos
     rw_mol.GetConformer.return_value = conf
+    rw_mol.GetNumAtoms.return_value = 4
 
     atoms = []
     for _ in range(n_atoms):
@@ -548,6 +549,126 @@ def _make_mol_eq(coords=None, symbols=("H", "H")):
     mol_eq.atom_coords.return_value = coords
     mol_eq.atom_symbol.side_effect = lambda i: symbols[i]
     return mol_eq
+
+
+class _Conformer:
+    """Positions that a fake RDKit transform can move or spoil."""
+
+    def __init__(self, xyz):
+        self.xyz = [types.SimpleNamespace(x=x, y=y, z=z) for x, y, z in xyz]
+
+    def GetAtomPosition(self, i):
+        return self.xyz[i]
+
+    def SetAtomPosition(self, i, pos):
+        self.xyz[i] = pos
+
+
+class TestRigidScanThatCannotMove(unittest.TestCase):
+    def _scan(self, kind, xyz, transforms):
+        chem_mock, rw_mol, _conf = _make_rd_stub(n_atoms=len(xyz))
+        rw_mol.GetConformer.return_value = _Conformer(xyz)
+        rw_mol.GetNumAtoms.return_value = len(xyz)
+        params = {
+            "type": kind,
+            "atoms": list(range(len(xyz))),
+            "start": 100.0,
+            "end": 120.0,
+            "steps": 3,
+        }
+        return _run(
+            _base_config("Rigid Scan", params), chem_mock=chem_mock, rdmt_mock=transforms
+        )
+
+    def test_angle_of_a_linear_molecule_names_the_atoms(self):
+        """The message blamed a ring."""
+        transforms = MagicMock()
+        transforms.SetAngleDeg.side_effect = ValueError("bad angle")
+        w, _results, _out = self._scan(
+            "Angle", [(0, 0, -1.2), (0, 0, 0), (0, 0, 1.2)], transforms
+        )
+        message = w.error_signal.emit.call_args[0][0]
+        self.assertIn("atoms 1, 2 and 3 lie on one line", message)
+        self.assertNotIn("ring", message)
+        w.result_signal.emit.assert_not_called()
+
+    def test_nan_coordinates_do_not_reach_pyscf(self):
+        """RDKit writes NaN for the dihedral of a linear H-C-C-H."""
+
+        def spoil(conf, *_args):
+            nan = float("nan")
+            conf.SetAtomPosition(3, types.SimpleNamespace(x=nan, y=nan, z=nan))
+
+        transforms = MagicMock()
+        transforms.SetDihedralDeg.side_effect = spoil
+        w, _results, _out = self._scan(
+            "Dihedral", [(0, 0, -1.7), (0, 0, -0.6), (0, 0, 0.6), (0, 0, 1.7)], transforms
+        )
+        self.assertIn("lie on one line", w.error_signal.emit.call_args[0][0])
+        atoms = [str(c.kwargs.get("atom")) for c in _mod.gto.M.call_args_list]
+        self.assertFalse(any("nan" in a for a in atoms))
+
+    def test_each_point_starts_from_the_input_geometry(self):
+        """One refused point must not spoil the later ones."""
+        seen = []
+
+        def move(conf, *_args):
+            seen.append(conf.GetAtomPosition(2).x)
+            bad = float("nan") if len(seen) == 1 else 1.0
+            conf.SetAtomPosition(2, types.SimpleNamespace(x=bad, y=1.0, z=0.0))
+
+        transforms = MagicMock()
+        transforms.SetAngleDeg.side_effect = move
+        w, results, _out = self._scan("Angle", [(1, 0, 0), (0, 0, 0), (0.1, 1, 0)], transforms)
+        self.assertEqual(seen, [0.1, 0.1, 0.1])
+        self.assertEqual([r["step"] for r in results["scan_results"]], [2, 3])
+        logs = " ".join(str(c) for c in w.log_signal.emit.call_args_list)
+        self.assertIn("Rigid scan incomplete", logs)
+
+
+class TestRelaxedPointScf(unittest.TestCase):
+    """The final SCF of a relaxed point follows the state it was optimized on."""
+
+    def _run_point(self, energies, e_opt):
+        w = _make_worker(_base_config("Relaxed Scan", {}))
+        mf = MagicMock()
+        seeds = []
+
+        def scf(mf_, _mol, _method, dm):
+            seeds.append(dm)
+            mf_.e_tot = energies[dm]
+
+        w._scan_point_scf = scf
+        w._relaxed_point_scf(mf, MagicMock(), "UHF", "previous", ("optimizer", e_opt))
+        logs = " ".join(str(c) for c in w.log_signal.emit.call_args_list)
+        return seeds, mf.e_tot, logs
+
+    def test_seeded_from_this_points_optimizer(self):
+        seeds, e_tot, logs = self._run_point({"optimizer": -1.0, "previous": -0.9}, -1.0)
+        self.assertEqual((seeds, e_tot), (["optimizer"], -1.0))
+        self.assertNotIn("WARNING", logs)
+
+    def test_another_state_is_retried_then_reported(self):
+        seeds, e_tot, logs = self._run_point({"optimizer": -0.95, "previous": -0.9}, -1.0)
+        self.assertEqual(seeds, ["optimizer", "previous", "optimizer"])
+        self.assertEqual(e_tot, -0.95)
+        self.assertIn("another solution", logs)
+
+    def test_scan_passes_the_optimizers_state(self):
+        mol_eq = _make_mol_eq()
+        _install_geometric(mol_eq)
+        base = MagicMock()
+        base.make_rdm1.return_value = np.eye(2)
+
+        def kernel(_mf, constraints=None, callback=None):
+            callback({"g_scanner": types.SimpleNamespace(base=base), "energy": -1.05})
+            return True, mol_eq
+
+        sys.modules["pyscf.geomopt.geometric_solver"].kernel = kernel
+        params = {"type": "Dist", "atoms": [0, 1], "start": 0.7, "end": 0.9, "steps": 2}
+        fake_mf = FakeMF()
+        _run(_base_config("Relaxed Scan", params), fake_mf=fake_mf)
+        np.testing.assert_array_equal(fake_mf.kernel_dm0[-1], np.eye(2))
 
 
 class TestRelaxedScan(unittest.TestCase):
