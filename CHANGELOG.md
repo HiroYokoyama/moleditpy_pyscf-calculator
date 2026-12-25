@@ -8,6 +8,12 @@ Bugs that produced wrong results without any visible error are marked
 of them looked plausible on screen, so files and figures made with an affected
 version are worth checking.
 
+## 5.1.6 — 2026-12-25
+
+- Scan results: the box shown for the point under the mouse was cut off at the right
+  and top edges of the graph. It now opens on the side where it fits.
+- The box stayed open after the mouse had left the graph.
+
 ## 5.1.5 — 2026-12-23
 
 From a second full review of the plugin.
