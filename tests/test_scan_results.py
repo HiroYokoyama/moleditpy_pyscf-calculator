@@ -14,7 +14,12 @@ from unittest.mock import MagicMock, mock_open, patch
 def _load_module_direct(relpath, module_name):
     src = os.path.join(os.path.dirname(__file__), "..", relpath)
     src = os.path.normpath(src)
-    spec = importlib.util.spec_from_file_location(module_name, src)
+    # In a package of its own, so that the module can import its siblings.
+    package = types.ModuleType(module_name + "_package")
+    package.__path__ = [os.path.dirname(src)]
+    sys.modules[package.__name__] = package
+    name = os.path.splitext(os.path.basename(src))[0]
+    spec = importlib.util.spec_from_file_location(f"{package.__name__}.{name}", src)
     mod = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = mod
     spec.loader.exec_module(mod)

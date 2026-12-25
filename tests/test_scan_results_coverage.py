@@ -551,7 +551,27 @@ class TestOnPick(unittest.TestCase):
         mock_set.assert_not_called()
 
 
+def mock_tooltip(case, module):
+    """Replace the drawing side of the tooltip, for a dialog with a mock canvas."""
+
+    def under(_axes, scatter, event):
+        found, details = scatter.contains(event)
+        return details["ind"][0] if found else None
+
+    def place(annotation, _xy, text):
+        annotation.set_text(text)
+        annotation.set_visible(True)
+
+    for name, fake in (("point_under_mouse", under), ("place_tooltip", place)):
+        patcher = patch.object(module, name, fake)
+        patcher.start()
+        case.addCleanup(patcher.stop)
+
+
 class TestOnHover(unittest.TestCase):
+    def setUp(self):
+        mock_tooltip(self, sr_mod)
+
     def _make_dlg(self):
         dlg = _make_bare_dialog(
             results=[{"value": 1.0, "energy": -1.0}, {"value": 2.0, "energy": -2.0}]
@@ -563,7 +583,6 @@ class TestOnHover(unittest.TestCase):
         dlg = self._make_dlg()
         dlg.annot.get_visible.return_value = False
         event = MagicMock()
-        event.inaxes = dlg.canvas.axes
         dlg.scatter.contains.return_value = (True, {"ind": [0]})
         dlg.scatter.get_offsets.return_value = [(1.0, -1.0), (2.0, -2.0)]
         dlg.unit_combo.currentText.return_value = "Hartree"
@@ -580,7 +599,6 @@ class TestOnHover(unittest.TestCase):
         dlg.results[1]["converged"] = False
         dlg.annot.get_visible.return_value = False
         event = MagicMock()
-        event.inaxes = dlg.canvas.axes
         dlg.scatter.contains.return_value = (True, {"ind": [1]})
         dlg.scatter.get_offsets.return_value = [(1.0, -1.0), (2.0, -2.0)]
         dlg.unit_combo.currentText.return_value = "Hartree"
@@ -592,7 +610,6 @@ class TestOnHover(unittest.TestCase):
         dlg = self._make_dlg()
         dlg.annot.get_visible.return_value = False
         event = MagicMock()
-        event.inaxes = dlg.canvas.axes
         dlg.scatter.contains.return_value = (True, {"ind": [1]})
         dlg.scatter.get_offsets.return_value = [(1.0, -1.0), (2.0, -2.0)]
         dlg.unit_combo.currentText.return_value = "kJ/mol"
@@ -606,7 +623,6 @@ class TestOnHover(unittest.TestCase):
         dlg = self._make_dlg()
         dlg.annot.get_visible.return_value = False
         event = MagicMock()
-        event.inaxes = dlg.canvas.axes
         dlg.scatter.contains.return_value = (True, {"ind": [0]})
         dlg.scatter.get_offsets.return_value = [(1.0, -1.0), (2.0, -2.0)]
         dlg.unit_combo.currentText.return_value = "kcal/mol"
@@ -624,7 +640,7 @@ class TestOnHover(unittest.TestCase):
         dlg = self._make_dlg()
         dlg.annot.get_visible.return_value = True
         event = MagicMock()
-        event.inaxes = None
+        dlg.scatter.contains.return_value = (False, {})
 
         dlg.on_hover(event)
 
@@ -636,7 +652,6 @@ class TestOnHover(unittest.TestCase):
         dlg.scatter = None
         dlg.annot.get_visible.return_value = False
         event = MagicMock()
-        event.inaxes = dlg.canvas.axes
 
         dlg.on_hover(event)  # must not raise
 
@@ -644,7 +659,6 @@ class TestOnHover(unittest.TestCase):
         dlg = self._make_dlg()
         dlg.annot.get_visible.return_value = False
         event = MagicMock()
-        event.inaxes = dlg.canvas.axes
         dlg.scatter.contains.return_value = (False, {})
 
         dlg.on_hover(event)
@@ -1114,9 +1128,8 @@ class TestSaveGif(unittest.TestCase):
             information=MagicMock(), warning=MagicMock(), critical=MagicMock()
         )
         app.processEvents.side_effect = on_events
-        progress.wasCanceled.side_effect = (
-            lambda: cancel_after is not None
-            and app.processEvents.call_count >= cancel_after
+        progress.wasCanceled.side_effect = lambda: (
+            cancel_after is not None and app.processEvents.call_count >= cancel_after
         )
         with (
             patch.object(sr_mod, "HAS_PIL", True),

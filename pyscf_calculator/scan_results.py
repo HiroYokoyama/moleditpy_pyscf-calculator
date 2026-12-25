@@ -31,6 +31,8 @@ import matplotlib.collections
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 
+from .graph_tooltip import place_tooltip, point_under_mouse
+
 logger = logging.getLogger(__name__)
 
 _HARTREE_TO_KJMOL = 2625.5
@@ -143,6 +145,7 @@ class ScanResultDialog(QDialog):
         # Connect pick and hover events
         self.canvas.mpl_connect("pick_event", self.on_pick)
         self.canvas.mpl_connect("motion_notify_event", self.on_hover)
+        self.canvas.mpl_connect("figure_leave_event", self.hide_tooltip)
 
         # Create annotation for tooltip (hidden by default)
         self.annot = self._make_annot()
@@ -520,29 +523,29 @@ class ScanResultDialog(QDialog):
             idx = event.ind[0]
             self.set_frame(idx)
 
-    def on_hover(self, event):
-        """Update and show tooltip on hover"""
-        vis = self.annot.get_visible()
-        if event.inaxes == self.canvas.axes and getattr(self, "scatter", None):
-            cont, ind = self.scatter.contains(event)
-            if cont:
-                idx = ind["ind"][0]
-                self.annot.xy = self.scatter.get_offsets()[idx]
-                unit, _ = self._energy_settings()
-                val = self.results[idx]["value"]
-                disp_energy = self._to_display(self.results[idx]["energy"])
-                # full precision: the tooltip is where exact values are read
-                text = f"X: {val:.6f}\nY: {disp_energy:.8f} {unit}"
-                if not self.results[idx].get("converged", True):
-                    text += "\nSCF NOT CONVERGED"
-                self.annot.set_text(text)
-                self.annot.set_visible(True)
-                self.canvas.draw_idle()
-                return
-
-        if vis:
+    def hide_tooltip(self, _event=None):
+        """Hide the tooltip once the mouse is no longer on a point."""
+        if self.annot.get_visible():
             self.annot.set_visible(False)
             self.canvas.draw_idle()
+
+    def on_hover(self, event):
+        """Show the tooltip of the point under the mouse, or hide it."""
+        idx = None
+        if getattr(self, "scatter", None):
+            idx = point_under_mouse(self.canvas.axes, self.scatter, event)
+        if idx is None:
+            self.hide_tooltip()
+            return
+        unit, _ = self._energy_settings()
+        val = self.results[idx]["value"]
+        disp_energy = self._to_display(self.results[idx]["energy"])
+        # full precision: the tooltip is where exact values are read
+        text = f"X: {val:.6f}\nY: {disp_energy:.8f} {unit}"
+        if not self.results[idx].get("converged", True):
+            text += "\nSCF NOT CONVERGED"
+        place_tooltip(self.annot, self.scatter.get_offsets()[idx], text)
+        self.canvas.draw_idle()
 
     def set_frame(self, idx):
         if not self.trajectory or idx < 0 or idx >= len(self.trajectory):
