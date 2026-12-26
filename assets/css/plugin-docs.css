@@ -1,4 +1,4 @@
-/* plugin-docs.css 2026-12-26 -- identical copy in every plugin page repo; bump the date when changing it. */
+/* plugin-docs.css -- copied from moleditpy-common-tools (site/plugin-docs.css); change it there, not here. */
 /* Companion to python_molecular_editor's manual stylesheet. */
 .skip-link {
   position: fixed;

@@ -1,0 +1,10 @@
+{
+  "repository": "HiroYokoyama/moleditpy-common-tools",
+  "commit": "4481fae323177e3f265ca778eb62f87dc4191d05",
+  "files": {
+    "assets/css/plugin-docs.css": {
+      "source": "site/plugin-docs.css",
+      "sha256_lf": "9d80aa7ff57ce31410716154378e99b40fc1089077dcdafc7e7e5e5dd3aa3ddf"
+    }
+  }
+}
