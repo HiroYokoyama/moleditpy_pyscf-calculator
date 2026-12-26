@@ -1,4 +1,4 @@
-/* plugin-docs.css 2026-10-29 -- identical copy in every plugin page repo; bump the date when changing it. */
+/* plugin-docs.css 2026-12-26 -- identical copy in every plugin page repo; bump the date when changing it. */
 /* Companion to python_molecular_editor's manual stylesheet. */
 .skip-link {
   position: fixed;
@@ -33,6 +33,8 @@
   box-shadow: none;
 }
 .plugin-docs .page-content table { width: 100%; table-layout: auto; }
+/* Not "anywhere": it lets a narrow column shrink to one letter per line. */
+.plugin-docs .page-content th, .plugin-docs .page-content td { overflow-wrap: break-word; }
 .plugin-docs .page-content pre { overflow-wrap: normal; }
 .plugin-docs .page-content h4 { margin-top: 1.75rem; margin-bottom: .75rem; }
 .plugin-docs .page-content hr { border: 0; border-top: 1px solid var(--border-color); margin: 2rem 0; }
