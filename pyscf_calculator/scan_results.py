@@ -32,6 +32,7 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 
 from .graph_tooltip import place_tooltip, point_under_mouse
+from .utils import UNKNOWN_BONDS_PROP, show_molecule
 
 logger = logging.getLogger(__name__)
 
@@ -452,7 +453,7 @@ class ScanResultDialog(QDialog):
 
             # Set as current molecule in context
             if self.context and getattr(self, "update_structure", True):
-                self.context.current_molecule = self.base_mol
+                show_molecule(self.context, self.base_mol)
                 self._taken_over()
                 # context.current_molecule's setter only pushes the mol to
                 # the 3D view; it does not touch the unsaved-changes flag
@@ -516,6 +517,9 @@ class ScanResultDialog(QDialog):
                 except Exception as e2:  # noqa: BLE001
                     logger.warning("Could not determine connectivity: %s", e2)
                     mol = Chem.RWMol(bare)
+                mol.SetIntProp(UNKNOWN_BONDS_PROP, 1)
+        else:
+            mol.SetIntProp(UNKNOWN_BONDS_PROP, 1)  # the host's bonds are all single
         return mol.GetMol()
 
     def on_pick(self, event):
@@ -622,7 +626,7 @@ class ScanResultDialog(QDialog):
             # Auto-loading history is read-only until a frame is selected.
             self.update_structure = True
             if self.base_mol is not None:
-                self.context.current_molecule = self.base_mol
+                show_molecule(self.context, self.base_mol)
                 self.context.mark_project_modified()
             self._taken_over()
 

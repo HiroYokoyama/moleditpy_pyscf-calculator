@@ -84,12 +84,13 @@ class TestUtils(unittest.TestCase):
         mw.state_manager.has_unsaved_changes = False
         context.get_main_window.return_value = mw
 
-        utils.Chem.MolFromPDBBlock = MagicMock(return_value="pdb_mol")
+        pdb_mol = MagicMock()
+        utils.Chem.MolFromPDBBlock = MagicMock(return_value=pdb_mol)
 
         utils.update_molecule_from_xyz(context, "ATOM 1 H", mark_modified=True)
 
         utils.Chem.MolFromPDBBlock.assert_called_with("ATOM 1 H")
-        self.assertEqual(context.current_molecule, "pdb_mol")
+        self.assertIs(context.current_molecule, pdb_mol)
 
     def test_update_molecule_from_xyz_standard_xyz(self):
         context = MagicMock()
@@ -115,6 +116,29 @@ class TestUtils(unittest.TestCase):
         # Bare atom lines go to the reader as-is; it handles both layouts.
         reader.assert_called_with(raw_block)
         self.assertEqual(context.current_molecule, "raw_mol")
+
+
+class TestShowMolecule(unittest.TestCase):
+    """The host must know when a molecule has no bond orders."""
+
+    def flag(self, new, before, flag):
+        def mol(marked):
+            return MagicMock(**{"HasProp.return_value": marked})
+
+        context = MagicMock()
+        context.get_main_window.return_value.is_xyz_derived = flag
+        context.current_molecule = None if before is None else mol(before)
+        utils.show_molecule(context, mol(new))
+        changed = context.get_main_window.return_value.is_xyz_derived is not flag
+        self.assertEqual(context.set_3d_features_enabled.called, changed)
+        return context.get_main_window.return_value.is_xyz_derived
+
+    def test_marked_molecule_sets_it(self):
+        self.assertIs(self.flag(True, None, False), True)
+
+    def test_known_orders_take_back_only_our_mark(self):
+        self.assertIs(self.flag(False, True, True), False)
+        self.assertIs(self.flag(False, False, True), True)
 
 
 class TestReadXyzFrames(unittest.TestCase):
