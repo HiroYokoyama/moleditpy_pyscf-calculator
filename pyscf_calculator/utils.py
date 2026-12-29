@@ -271,8 +271,33 @@ def update_molecule_from_xyz(context, xyz_content, mark_modified=True):
                 except Exception as e2:  # noqa: BLE001
                     logger.warning("Could not determine connectivity: %s", e2)
                 new_mol = fresh
+            new_mol.SetIntProp(UNKNOWN_BONDS_PROP, 1)
 
         _replace_molecule(context, new_mol, mark_modified)
+
+
+# MoleditPy's own mark of a molecule whose bonds come from the distances alone.
+UNKNOWN_BONDS_PROP = "_xyz_skip_checks"
+
+
+def show_molecule(context, mol):
+    """Make *mol* MoleditPy's molecule and tell it whether bond orders are unknown.
+
+    It then offers no 3D optimization, as for an XYZ file read without them. A
+    molecule without the mark only takes back what a marked one before it set.
+    """
+    mw = context.get_main_window()
+    known = getattr(mw, "is_xyz_derived", False)
+    if mw is not None and mol is not None:
+        before = getattr(context, "current_molecule", None)
+        if mol.HasProp(UNKNOWN_BONDS_PROP):
+            mw.is_xyz_derived = True
+        elif before is not None and before.HasProp(UNKNOWN_BONDS_PROP):
+            mw.is_xyz_derived = False
+    context.current_molecule = mol
+    if getattr(mw, "is_xyz_derived", False) != known:
+        # MoleditPy reads the flag only when it sets its buttons.
+        context.set_3d_features_enabled(True)
 
 
 def _replace_molecule(context, new_mol, mark_modified):
@@ -292,7 +317,7 @@ def _replace_molecule(context, new_mol, mark_modified):
                     "Failed to check dirty state in StateManager: %s", _e
                 )
 
-    context.current_molecule = new_mol
+    show_molecule(context, new_mol)
     if mark_modified:
         context.mark_project_modified()
 
