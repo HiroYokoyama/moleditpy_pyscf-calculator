@@ -74,19 +74,50 @@ def test_cancelled_waiter_does_not_change_streams(monkeypatch, tmp_path):
 
 
 def test_partial_descriptor_setup_is_rolled_back(monkeypatch, tmp_path):
+    """Unexpected non-OSError failure partway through FD setup still rolls back
+    already-redirected descriptors and closes the log file.
+
+    Updated from OSError to RuntimeError: per-FD OSError (e.g. EBADF under
+    pythonw.exe where FD 1/2 are closed) is now skipped gracefully instead of
+    aborting capture (tested below).
+    """
     mod = load_module(monkeypatch, "worker")
     monkeypatch.setattr(mod, "_flush_c_stdio", lambda: None)
-    monkeypatch.setattr(mod.os, "dup", MagicMock(side_effect=[101, OSError("stderr unavailable")]))
-    restore = MagicMock()
+    monkeypatch.setattr(
+        mod.os, "dup", MagicMock(side_effect=[101, RuntimeError("unexpected failure")])
+    )
+    dup2 = MagicMock()
     close = MagicMock()
-    monkeypatch.setattr(mod.os, "dup2", restore)
+    monkeypatch.setattr(mod.os, "dup2", dup2)
     monkeypatch.setattr(mod.os, "close", close)
     capture = mod.CaptureStdOut(tmp_path / "capture.log")
-    with pytest.raises(OSError):
+    with pytest.raises(RuntimeError):
         capture.__enter__()
-    restore.assert_called_once_with(101, capture.original_stdout_fd)
+    assert dup2.call_args_list[-1].args == (101, capture.original_stdout_fd)
     close.assert_called_once_with(101)
     assert capture.log_file is None
+
+
+def test_pythonw_closed_fds_and_flush_errors_do_not_crash_capture(monkeypatch, tmp_path):
+    """Under pythonw.exe, FD 1/2 are closed (os.dup raises EBADF) and
+    stream.flush() may raise OSError/ValueError; CaptureStdOut must still
+    open the log file cleanly."""
+    import errno
+    import sys
+
+    mod = load_module(monkeypatch, "worker")
+    monkeypatch.setattr(mod, "_flush_c_stdio", lambda: None)
+    monkeypatch.setattr(
+        mod.os, "dup", MagicMock(side_effect=OSError(errno.EBADF, "Bad file descriptor"))
+    )
+    bad_stream = MagicMock()
+    bad_stream.flush.side_effect = OSError("closed stream")
+    monkeypatch.setattr(sys, "stdout", bad_stream)
+    monkeypatch.setattr(sys, "stderr", bad_stream)
+    with mod.CaptureStdOut(tmp_path / "pythonw.log") as fh:
+        assert fh is not None
+        fh.write("ok\n")
+    assert (tmp_path / "pythonw.log").read_text(encoding="utf-8") == "ok\n"
 
 
 def test_capture_accepts_log_sink_without_cancellation_flag(monkeypatch, tmp_path):

@@ -10,6 +10,12 @@ def point_under_mouse(axes, scatter, event):
     A point on the frame of the axes counts from either side of the frame, but
     not one that zooming has moved out of view.
     """
+    if (
+        event is None
+        or getattr(event, "x", None) is None
+        or getattr(event, "y", None) is None
+    ):
+        return None
     found, details = scatter.contains(event)
     if not found:
         return None

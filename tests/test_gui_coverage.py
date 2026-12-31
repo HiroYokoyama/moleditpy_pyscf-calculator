@@ -251,6 +251,23 @@ class TestOnError(unittest.TestCase):
         with patch.object(_gui_mod.QMessageBox, "critical"):
             dlg.on_error("bad")  # must not raise
 
+    def test_on_error_ignored_when_closing_or_stopped_worker(self):
+        dlg = _make_dialog_bare()
+        dlg.log = MagicMock()
+        dlg.closing = True
+        with patch.object(_gui_mod.QMessageBox, "critical") as mock_crit:
+            dlg.on_error("late")
+        mock_crit.assert_not_called()
+        dlg.log.assert_not_called()
+
+        dlg.closing = False
+        stopped_worker = MagicMock()
+        stopped_worker._stop_requested = True
+        with patch.object(_gui_mod.QMessageBox, "critical") as mock_crit:
+            dlg.on_error("late", worker=stopped_worker)
+        mock_crit.assert_not_called()
+        dlg.log.assert_not_called()
+
 
 class TestSafeStopWorker(unittest.TestCase):
     def _make_dlg(self):
@@ -450,7 +467,25 @@ class TestLoadSettingsHistoryAndAutoLoad(unittest.TestCase):
 
         dlg.load_settings()
 
-        self.assertEqual(dlg.calc_history, [os.path.join("proj", "rel_result")])
+        self.assertEqual(
+            dlg.calc_history, [os.path.abspath(os.path.join("proj", "rel_result"))]
+        )
+
+    def test_bare_relative_project_path_resolves_against_cwd(self):
+        dlg = self._make_dlg_for_load_settings()
+        context = MagicMock()
+        mw = MagicMock()
+        mw.init_manager.current_file_path = "mol.pmeprj"
+        context.get_main_window.return_value = mw
+        dlg.context = context
+        dlg.settings = {"calc_history": ["rel_result"]}
+
+        dlg.load_settings()
+
+        expected_dir = os.path.dirname(os.path.abspath("mol.pmeprj"))
+        self.assertEqual(
+            dlg.calc_history, [os.path.normpath(os.path.join(expected_dir, "rel_result"))]
+        )
 
     def test_absolute_history_is_kept_as_it_is(self):
         dlg = self._make_dlg_for_load_settings()
@@ -741,6 +776,73 @@ class TestSaveSettings(unittest.TestCase):
         dlg.update_internal_state = MagicMock()
         dlg.save_settings()
         dlg.update_internal_state.assert_called_once()
+
+
+class TestIssue38GuiFixes(unittest.TestCase):
+    def test_keep_settings_on_close_updates_existing_charge_spin_only(self):
+        dlg = _make_dialog_bare()
+        dlg.calc_tab = MagicMock()
+        dlg.calc_tab.charge_input.currentText.return_value = "2"
+        dlg.calc_tab.spin_input.currentText.return_value = "3 (Triplet)"
+        dlg.calc_tab.auto_method_from = None
+        dlg.calc_tab.out_dir_edit.text.return_value = "/out"
+        dlg.calc_tab.scan_params = None
+
+        # Fresh settings: charge/spin stay absent so auto-detect keeps working
+        dlg.settings = {}
+        dlg._keep_settings_on_close()
+        self.assertNotIn("charge", dlg.settings)
+        self.assertNotIn("spin", dlg.settings)
+
+        # Already stored: updated to match the user's edits instead of staying stale
+        dlg.settings = {"charge": "0", "spin": "1 (Singlet)"}
+        dlg._keep_settings_on_close()
+        self.assertEqual(dlg.settings["charge"], "2")
+        self.assertEqual(dlg.settings["spin"], "3 (Triplet)")
+
+    def test_auto_load_aborts_when_calc_worker_active(self):
+        dlg = _make_dialog_bare()
+        dlg.calc_history = ["/results/job_1"]
+        dlg.calc_tab = MagicMock()
+        dlg.calc_tab.worker = MagicMock()
+        dlg.vis_tab = MagicMock(load_worker=None, prop_worker=None)
+        dlg._auto_load("/results/job_1")
+        dlg.vis_tab.load_result_folder.assert_not_called()
+
+    def test_close_scan_config_dialog_on_close_reset_and_load(self):
+        for method_name in ("closeEvent", "on_document_reset", "load_settings"):
+            with self.subTest(method=method_name):
+                dlg = _make_dialog_bare()
+                scan_dlg = MagicMock()
+                dlg.calc_tab = MagicMock()
+                dlg.calc_tab._scan_config_dlg = scan_dlg
+                dlg.calc_tab.worker = None
+                dlg.vis_tab = None
+                dlg.log = MagicMock()
+                with patch.object(dlg, "apply_defaults"):
+                    if method_name == "closeEvent":
+                        dlg.closeEvent(MagicMock())
+                    else:
+                        getattr(dlg, method_name)()
+                scan_dlg.close.assert_called_once()
+                self.assertIsNone(dlg.calc_tab._scan_config_dlg)
+
+    def test_update_internal_state_bare_relative_project_path(self):
+        dlg = _make_dialog_bare()
+        dlg.calc_tab = MagicMock()
+        dlg.calc_tab.out_dir_edit.text.return_value = "results"
+        expected_dir = os.path.dirname(os.path.abspath("mol.pmeprj"))
+        dlg.calc_history = [os.path.join(expected_dir, "results", "job_1")]
+        mw = MagicMock()
+        mw.init_manager.current_file_path = "mol.pmeprj"
+        dlg.context = MagicMock()
+        dlg.context.get_main_window.return_value = mw
+
+        dlg.update_internal_state()
+
+        self.assertEqual(
+            dlg.settings["calc_history"], [os.path.join("results", "job_1")]
+        )
 
 
 if __name__ == "__main__":

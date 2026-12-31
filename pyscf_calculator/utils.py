@@ -1,6 +1,6 @@
 import logging
-import os
 import math
+import os
 
 from rdkit import Chem
 
@@ -196,7 +196,9 @@ def mol_from_xyz_block(xyz_text):
 
 def _read_structure(xyz_content):
     """RDKit molecule from PDB or XYZ text (no bonds for XYZ), or None."""
-    if "ATOM" in xyz_content:
+    if any(
+        ln.startswith(("ATOM  ", "HETATM")) for ln in xyz_content.splitlines()
+    ):
         return Chem.MolFromPDBBlock(xyz_content)
     # Standard XYZ block or bare atom lines
     return mol_from_xyz_block(xyz_content)
@@ -212,11 +214,14 @@ def has_atoms_of_xyz(mol, xyz_content):
     ]
 
 
-def update_molecule_from_xyz(context, xyz_content, mark_modified=True):
+def update_molecule_from_xyz(context, xyz_content, mark_modified=True, charge=None):
     """
     Update the current molecule in context with new coordinates from XYZ content.
     mark_modified: If True (default), allows the main window to mark the project as 'dirty' (*).
                    If False, suppresses the dirty flag (useful for transient viewing).
+    charge: Optional formal charge to use when determining bond orders from XYZ.
+            When None, inherits the replaced molecule's charge only if the two
+            molecules have the same element composition.
     """
     # This is tricky because recreating the molecule destroys properties.
     # We should try to align conformers if possible, or just load fresh.
@@ -231,29 +236,51 @@ def update_molecule_from_xyz(context, xyz_content, mark_modified=True):
     # Same atoms in the same order (an optimized or scanned geometry of the
     # current molecule): move them and keep its bonds, formal charges and
     # radicals. Re-perceiving from XYZ turned the methyl radical into CH3-.
-    reused = _with_new_coordinates(getattr(context, "current_molecule", None), new_mol) if new_mol else None
+    old_mol = getattr(context, "current_molecule", None)
+    reused = _with_new_coordinates(old_mol, new_mol) if new_mol else None
     if reused is not None:
         _replace_molecule(context, reused, mark_modified)
         return
 
     if new_mol:
-        # The XYZ carries no charge; take it from the molecule being replaced
-        # (same atoms). With charge=0 an ion either fails bond-order
-        # assignment or comes back as a spurious neutral radical.
-        charge = 0
-        try:
-            old_mol = context.current_molecule
-            if old_mol is not None and old_mol.GetNumAtoms() == new_mol.GetNumAtoms():
-                charge = int(Chem.GetFormalCharge(old_mol))
-        except (AttributeError, RuntimeError, TypeError, ValueError) as _e:
-            logger.warning("Could not read the current molecule's charge: %s", _e)
+        # Compare element composition/order with the molecule being replaced so
+        # an unrelated molecule with the same atom count does not inherit a
+        # formal charge, and isotopes survive connectivity changes.
+        same_order = False
+        same_composition = False
+        if old_mol is not None:
+            try:
+                if old_mol.GetNumAtoms() == new_mol.GetNumAtoms():
+                    old_z = [a.GetAtomicNum() for a in old_mol.GetAtoms()]
+                    new_z = [a.GetAtomicNum() for a in new_mol.GetAtoms()]
+                    if len(old_z) == len(new_z):
+                        same_order = old_z == new_z
+                        same_composition = sorted(old_z) == sorted(new_z)
+            except (AttributeError, RuntimeError, TypeError, ValueError) as _e:
+                logger.warning("Could not compare molecule composition: %s", _e)
+
+        # The XYZ carries no charge; take it from the explicit parameter or
+        # from the molecule being replaced (same composition). With charge=0
+        # an ion either fails bond-order assignment or comes back as a spurious
+        # neutral radical.
+        if charge is None:
+            resolved_charge = 0
+            if same_composition:
+                try:
+                    resolved_charge = int(Chem.GetFormalCharge(old_mol))
+                except (AttributeError, RuntimeError, TypeError, ValueError) as _e:
+                    logger.warning(
+                        "Could not read the current molecule's charge: %s", _e
+                    )
+        else:
+            resolved_charge = int(charge)
 
         # determine bond and bond order by rdkit
         try:
             from rdkit.Chem import rdDetermineBonds
 
             rdDetermineBonds.DetermineConnectivity(new_mol)
-            rdDetermineBonds.DetermineBondOrders(new_mol, charge=charge)
+            rdDetermineBonds.DetermineBondOrders(new_mol, charge=resolved_charge)
         except ImportError:
             # Fallback for older RDKit?
             pass
@@ -272,6 +299,17 @@ def update_molecule_from_xyz(context, xyz_content, mark_modified=True):
                     logger.warning("Could not determine connectivity: %s", e2)
                 new_mol = fresh
             new_mol.SetIntProp(UNKNOWN_BONDS_PROP, 1)
+
+        # Preserve isotope labels when atom identities and order match even if
+        # connectivity changed and bond determination ran from scratch.
+        if same_order and old_mol is not None:
+            try:
+                for old_atom, new_atom in zip(old_mol.GetAtoms(), new_mol.GetAtoms()):
+                    iso = int(old_atom.GetIsotope() or 0)
+                    if iso > 0:
+                        new_atom.SetIsotope(iso)
+            except (AttributeError, RuntimeError, TypeError, ValueError) as _e:
+                logger.warning("Could not preserve isotope labels: %s", _e)
 
         _replace_molecule(context, new_mol, mark_modified)
 
@@ -292,8 +330,11 @@ def show_molecule(context, mol):
         before = getattr(context, "current_molecule", None)
         if mol.HasProp(UNKNOWN_BONDS_PROP):
             mw.is_xyz_derived = True
-        elif before is not None and before.HasProp(UNKNOWN_BONDS_PROP):
-            mw.is_xyz_derived = False
+        elif before is not None:
+            get_bonds = getattr(before, "GetNumBonds", None)
+            before_unbonded = callable(get_bonds) and get_bonds() == 0
+            if before.HasProp(UNKNOWN_BONDS_PROP) or before_unbonded:
+                mw.is_xyz_derived = False
     context.current_molecule = mol
     if getattr(mw, "is_xyz_derived", False) != known:
         # MoleditPy reads the flag only when it sets its buttons.

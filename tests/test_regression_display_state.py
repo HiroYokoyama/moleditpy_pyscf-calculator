@@ -120,6 +120,7 @@ def vis_tab(monkeypatch):
     widgets.QTableWidget, widgets.QTableWidgetItem = _Table, _Item
     widgets.QMessageBox = MagicMock()
     widgets.QHeaderView = MagicMock()
+    widgets.QAbstractItemView = MagicMock()
     package = types.ModuleType(_PKG)
     package.__path__ = [str(_SRC)]
     stubs = {
@@ -258,7 +259,7 @@ def test_click_redraws_a_surface_removed_behind_the_visualizer(tab, mode, name):
     # both visualizers still remember the actor they drew
     tab.visualizer = types.SimpleNamespace(plotter=plotter, actors={"n": 1})
     tab.mapped_visualizer = types.SimpleNamespace(plotter=plotter, actor=object())
-    tab.mode, tab._selected_path = mode, "/d/x.cube"
+    tab.mode, tab._selected_path, tab.loaded_file = mode, "/d/x.cube", "/d/x.cube"
     tab.update_visualization = MagicMock()
     item = MagicMock()
     item.toolTip.return_value = "/d/x.cube"

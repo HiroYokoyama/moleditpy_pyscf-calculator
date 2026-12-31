@@ -7,7 +7,7 @@ import os
 import sys
 import time
 import weakref
-from functools import lru_cache
+from functools import cache
 
 from PySide6 import QtCore
 from PySide6.QtCore import QCoreApplication, QObject, Qt, Slot
@@ -74,7 +74,7 @@ def _exit_around_workers():
         os._exit(0)
 
 
-@lru_cache(maxsize=None)
+@cache
 def _receiver_type(signature):
     class CallbackReceiver(QObject):
         def __init__(self, owner, callback):
@@ -97,5 +97,5 @@ def connect_queued(signal, callback, owner=None, signature=(), cleanup=()):
     receiver = _receiver_type(tuple(signature))(owner, callback)
     signal.connect(receiver.dispatch, Qt.ConnectionType.QueuedConnection)
     for terminal in cleanup:
-        terminal.connect(receiver.deleteLater)
+        terminal.connect(receiver.deleteLater, Qt.ConnectionType.QueuedConnection)
     return receiver

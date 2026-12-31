@@ -364,7 +364,7 @@ class TestPlotDataEdgeCases(unittest.TestCase):
 
 
 class TestOnUnitChanged(unittest.TestCase):
-    def test_replots_and_redraws(self):
+    def test_replots_via_plot_data(self):
         dlg = _make_bare_dialog(
             results=[{"value": 1.0, "energy": -1.0}, {"value": 2.0, "energy": -2.0}]
         )
@@ -375,20 +375,13 @@ class TestOnUnitChanged(unittest.TestCase):
         ):
             dlg.on_unit_changed("kJ/mol")
         mock_plot.assert_called_once()
-        mock_hl.assert_called_once_with(0)
-        dlg.canvas.draw.assert_called_once()
-
-    def test_no_frame_idx_skips_highlight(self):
-        dlg = _make_bare_dialog(
-            results=[{"value": 1.0, "energy": -1.0}, {"value": 2.0, "energy": -2.0}]
-        )
-        dlg.frame_idx = None
-        with (
-            patch.object(dlg, "plot_data"),
-            patch.object(dlg, "highlight_point") as mock_hl,
-        ):
-            dlg.on_unit_changed("kJ/mol")
         mock_hl.assert_not_called()
+        dlg.canvas.draw.assert_not_called()
+
+    def test_empty_results_does_not_crash(self):
+        dlg = _make_bare_dialog(results=[])
+        dlg.frame_idx = 0
+        dlg.on_unit_changed("kJ/mol")  # must not raise IndexError
 
 
 class TestHighlightPoint(unittest.TestCase):
@@ -1176,6 +1169,46 @@ class TestSaveGif(unittest.TestCase):
         )
         box.information.assert_not_called()
         self.assertEqual(toggle.call_count, 1)  # the pause before the export
+
+    def test_detached_during_export_does_not_resume_playing(self):
+        dlg = self._make_dlg(trajectory=["a", "b", "c"])
+        dlg.is_playing = True
+        dlg.timer = MagicMock()
+
+        def detach():
+            dlg._detached = True
+
+        _image, box, toggle = self._export(dlg, on_events=detach)
+        box.critical.assert_called_once()
+        self.assertEqual(toggle.call_count, 1)  # paused before, not resumed
+
+
+class TestScanResultsHardening(unittest.TestCase):
+    def test_codata_2018_conversion_constants(self):
+        self.assertAlmostEqual(sr_mod._HARTREE_TO_KJMOL, 2625.4996394799, places=10)
+        self.assertAlmostEqual(sr_mod._HARTREE_TO_KCALMOL, 627.5094740631, places=10)
+
+    def test_non_numeric_energies_do_not_crash_reference_or_display(self):
+        dlg = _make_bare_dialog(
+            results=[
+                {"value": 1.0, "energy": "bad"},
+                {"value": 1.1, "energy": None},
+                {"value": 1.2, "energy": -10.0},
+            ]
+        )
+        self.assertAlmostEqual(dlg._reference_energy(), -10.0)
+        self.assertTrue(sr_mod.math.isnan(dlg._to_display("bad")))
+        self.assertTrue(sr_mod.math.isnan(dlg._to_display(None)))
+
+    def test_plot_line_has_no_picker(self):
+        dlg = _make_bare_dialog(
+            results=[{"value": 1.0, "energy": -1.0}, {"value": 2.0, "energy": -2.0}]
+        )
+        dlg.plot_data()
+        line_kwargs = dlg.canvas.axes.plot.call_args_list[0].kwargs
+        self.assertNotIn("picker", line_kwargs)
+        scatter_kwargs = dlg.canvas.axes.scatter.call_args_list[0].kwargs
+        self.assertEqual(scatter_kwargs.get("picker"), 5)
 
 
 if __name__ == "__main__":

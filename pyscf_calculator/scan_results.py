@@ -36,8 +36,8 @@ from .utils import UNKNOWN_BONDS_PROP, show_molecule
 
 logger = logging.getLogger(__name__)
 
-_HARTREE_TO_KJMOL = 2625.5
-_HARTREE_TO_KCALMOL = 627.509
+_HARTREE_TO_KJMOL = 2625.4996394799
+_HARTREE_TO_KCALMOL = 627.5094740631
 _UNIT_FACTORS = {
     "Hartree": 1.0,
     "kJ/mol": _HARTREE_TO_KJMOL,
@@ -276,25 +276,41 @@ class ScanResultDialog(QDialog):
         )
         return unit, is_rel
 
+    @staticmethod
+    def _finite_float(value):
+        if isinstance(value, (bool, str, bytes)) or value is None:
+            return None
+        try:
+            val = float(value)
+        except (TypeError, ValueError):
+            return None
+        return val if math.isfinite(val) else None
+
     def _to_display(self, energy_ha):
         """An energy (Hartree) in the chosen unit, relative to the scan's
         minimum when "Relative" is ticked. Used by the plot, the highlight
         marker and the hover text alike."""
+        val = self._finite_float(energy_ha)
+        if val is None:
+            return float("nan")
         unit, is_rel = self._energy_settings()
         ref = self._reference_energy() if is_rel else 0.0
-        return (energy_ha - ref) * _UNIT_FACTORS.get(unit, 1.0)
+        return (val - ref) * _UNIT_FACTORS.get(unit, 1.0)
 
     def _reference_energy(self):
         """Zero of the relative scale: the lowest converged point. An
         unconverged energy is no bound and could shift the whole profile."""
-        conv = [
-            r["energy"]
-            for r in self.results
-            if r.get("converged", True) and math.isfinite(r["energy"])
-        ]
+        conv = []
+        finite = []
+        for r in self.results:
+            val = self._finite_float(r.get("energy"))
+            if val is None:
+                continue
+            finite.append(val)
+            if r.get("converged", True):
+                conv.append(val)
         if conv:
             return min(conv)
-        finite = [r["energy"] for r in self.results if math.isfinite(r["energy"])]
         return min(finite) if finite else 0.0
 
     def plot_data(self):
@@ -310,7 +326,7 @@ class ScanResultDialog(QDialog):
         self.canvas.axes.clear()
         # clear() removed the tooltip from the axes: hovering never showed it
         self.annot = self._make_annot()
-        self.canvas.axes.plot(x, y, "b-", label="Energy", picker=5)
+        self.canvas.axes.plot(x, y, "b-", label="Energy")
         # Unconverged SCF points get a hollow marker: their energy can sit
         # far off the surface and must not read as a real feature.
         conv = [bool(r.get("converged", True)) for r in self.results]
@@ -354,15 +370,6 @@ class ScanResultDialog(QDialog):
     def on_unit_changed(self, unit):
         """Replot when energy unit changes"""
         self.plot_data()
-        # Restore highlight if exists (not one the user cleared)
-        if (
-            not getattr(self, "_highlight_cleared", False)
-            and getattr(self, "frame_idx", None) is not None
-            and self.frame_idx >= 0
-        ):
-            self.highlight_point(self.frame_idx)
-
-        self.canvas.draw()
 
     def highlight_point(self, idx):
         # Remove old highlight if exists
@@ -954,5 +961,9 @@ class ScanResultDialog(QDialog):
         finally:
             self.setCursor(Qt.CursorShape.ArrowCursor)
             progress.close()
-            if was_playing and getattr(self, "_is_closing", False) is not True:
+            if (
+                was_playing
+                and getattr(self, "_is_closing", False) is not True
+                and not self._detached
+            ):
                 self.toggle_play()

@@ -251,13 +251,55 @@ class TestHomoLumoDetection(unittest.TestCase):
         )
 
     def test_restricted_open_shell_1d(self):
-        """PySCF writes one 0/1/2 array; the SOMO is the highest occupied."""
+        """PySCF writes one 0/1/2 array: HOMO is the highest doubly occupied
+        orbital and SOMO is the singly occupied orbital, matching relative_label.
+
+        Updated from the old test that expected task 'HOMO' to return '002_SOMO.cube':
+        orbital_index now accepts occ and resolves 'HOMO' and 'SOMO' consistently
+        with relative_label and the energy diagram.
+        """
         made = self._cubes(
-            ["HOMO", "LUMO"], np.array([2.0, 1.0, 0.0, 0.0]), self.ALPHA
+            ["HOMO", "SOMO", "LUMO"], np.array([2.0, 1.0, 0.0, 0.0]), self.ALPHA
         )
         self.assertEqual(
-            made, [("002_SOMO.cube", [1.0] * 4), ("003_LUMO.cube", [2.0] * 4)]
+            made,
+            [
+                ("001_HOMO.cube", [0.0] * 4),
+                ("002_SOMO.cube", [1.0] * 4),
+                ("003_LUMO.cube", [2.0] * 4),
+            ],
         )
+
+    def test_somo_indexing_and_strict_mo_parsing(self):
+        oi = self.mod.PropertyWorker.orbital_index
+        occ_rohf = np.array([2.0, 2.0, 1.0, 1.0, 0.0])
+        self.assertEqual(oi("SOMO", 3, 4, occ=occ_rohf), 3)
+        self.assertEqual(oi("SOMO-1", 3, 4, occ=occ_rohf), 2)
+        self.assertEqual(oi("SOMO+1", 3, 4, occ=occ_rohf), 4)
+        self.assertEqual(oi("HOMO", 3, 4, occ=occ_rohf), 1)
+        self.assertEqual(oi("HOMO-1", 3, 4, occ=occ_rohf), 0)
+        # SOMO without singly occupied orbitals must raise, NEVER match "MO"
+        with self.assertRaises(ValueError):
+            oi("SOMO-1", 1, 2, occ=np.array([2.0, 2.0, 0.0, 0.0]))
+        with self.assertRaises(ValueError):
+            oi("SOMO-1", 1, 2, occ=None)
+
+    def test_missing_scf_data_in_checkpoint_raises_clear_error(self):
+        self.mod.pyscf.lib.chkfile.load_mol.return_value = MagicMock()
+        self.mod.pyscf.scf.chkfile.load.return_value = None
+        pw = _make_property_worker(self.mod, ["HOMO"], tempfile.mkdtemp())
+        with self.assertRaisesRegex(ValueError, "no SCF orbital data"):
+            pw._generate(MagicMock())
+
+    def test_fractional_occ_spin_density_preserves_electrons(self):
+        make_rdm1 = MagicMock(side_effect=lambda c, o: o.copy())
+        self.mod.pyscf.scf.hf.make_rdm1 = make_rdm1
+        sys.modules["pyscf.scf"].hf.make_rdm1 = make_rdm1
+        occ = np.array([2.0, 0.6, 0.4, 0.0])
+        dm_a, dm_b = self.mod.PropertyWorker._spin_density_matrices(np.eye(4), occ)
+        np.testing.assert_allclose(dm_a, [1.0, 0.6, 0.4, 0.0])
+        np.testing.assert_allclose(dm_b, [1.0, 0.0, 0.0, 0.0])
+        np.testing.assert_allclose(dm_a + dm_b, occ)
 
     def test_2d_occupation_follows_alpha(self):
         occ = np.array([[1.0, 1.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0]])

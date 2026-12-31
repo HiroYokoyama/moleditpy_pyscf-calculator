@@ -490,3 +490,477 @@ def test_save_custom_defaults_omits_scan_params(monkeypatch):
         dlg.save_custom_defaults()
 
     assert "scan_params" not in captured
+
+
+# ---------------------------------------------------------------------------
+# 11. Kabsch rotation invalidates misaligned dm_opt; _run_final_scf & frequency
+#     stationarity checks require convergence and matched electronic state
+# ---------------------------------------------------------------------------
+
+
+def test_kabsch_alignment_rotation_vs_translation_handling(monkeypatch):
+    mod = load_module(monkeypatch, "worker")
+    w = mod.PySCFWorker("", {"method": "RHF"})
+    start = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    mol_start = SimpleNamespace(atom_coords=lambda: start)
+
+    # Pure translation: rotation is identity -> _alignment_rotated() is False
+    mol_trans = MagicMock()
+    mol_trans.atom_coords.return_value = start + np.array([2.0, -1.0, 3.0])
+    w._align_to_start(mol_trans, mol_start)
+    assert w._alignment_rotated() is False
+
+    # 90-degree rotation: _alignment_rotated() is True
+    rot90 = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    mol_rot = MagicMock()
+    mol_rot.atom_coords.return_value = start @ rot90.T
+    w._align_to_start(mol_rot, mol_start)
+    assert w._alignment_rotated() is True
+
+
+def test_run_final_scf_never_reverts_converged_fresh_to_unconverged_seeded(monkeypatch):
+    mod = load_module(monkeypatch, "worker")
+    w = mod.PySCFWorker("", {"method": "RHF"})
+    w._log = MagicMock()
+    w._opt_state = ("dm_opt", -10.0)
+
+    calls = []
+    mf = SimpleNamespace(e_tot=0.0, converged=False, mo_coeff="old", mo_occ="old")
+
+    def fake_run_scf(mf_arg, _mol, _method, dm0=None, force=False):
+        calls.append(dm0)
+        if dm0 == "dm_opt":
+            # Closer energy, but NOT converged!
+            mf_arg.e_tot = -10.00001
+            mf_arg.converged = False
+        else:
+            # Slightly further energy, but CONVERGED!
+            mf_arg.e_tot = -9.95
+            mf_arg.converged = True
+
+    w._run_scf = fake_run_scf
+    w._run_final_scf(mf, MagicMock(), "RHF")
+    # Must NOT revert back to the unconverged seeded SCF
+    assert calls == ["dm_opt", None]
+    assert mf.converged is True
+    assert mf.e_tot == pytest.approx(-9.95)
+    assert w._final_scf_matched_opt is False
+
+
+def test_run_frequency_checks_stationarity_when_final_scf_mismatched_or_unconverged(
+    monkeypatch, tmp_path
+):
+    mod = load_module(monkeypatch, "worker")
+    for mf_conv, matched in ((True, False), (False, True)):
+        w = mod.PySCFWorker("", {"job_type": "Optimization + Frequency"})
+        w.out_dir = str(tmp_path)
+        w._log = MagicMock()
+        w._final_scf_matched_opt = matched
+        check_stat = MagicMock(return_value=False)
+        w._check_stationary = check_stat
+        w._hessian = MagicMock(return_value=np.zeros((1, 1, 3, 3)))
+        w._report_imaginary_modes = MagicMock(return_value=0)
+        thermo = MagicMock()
+        thermo.harmonic_analysis.return_value = {
+            "freq_wavenumber": np.array([500.0]),
+            "freq_au": np.array([0.01]),
+            "norm_mode": np.zeros((1, 1, 3)),
+        }
+        thermo.thermo.return_value = {}
+        monkeypatch.setitem(sys.modules, "pyscf.hessian", SimpleNamespace(thermo=thermo))
+        monkeypatch.setitem(sys.modules, "pyscf.hessian.thermo", thermo)
+        mol = MagicMock()
+        mol.natm = 1
+        mol.atom_coords.return_value = np.zeros((1, 3))
+        mol.atom_pure_symbol.return_value = "H"
+        mf = SimpleNamespace(e_tot=-1.0, converged=mf_conv)
+        results = {"opt_converged": True}
+        w._run_frequency(mf, mol, "Optimization + Frequency", "RHF", results)
+        check_stat.assert_called_once_with(mf)
+        assert results["freq_data"]["stationary"] is False
+
+
+# ---------------------------------------------------------------------------
+# 12. _scan_point_scf accepts converged BS when symmetric SCF failed
+# ---------------------------------------------------------------------------
+
+
+def test_scan_point_scf_accepts_converged_bs_over_unconverged_symmetric(monkeypatch):
+    mod = load_module(monkeypatch, "worker")
+    w = mod.PySCFWorker("", {"method": "UHF", "spin": 1, "break_symmetry": True})
+    w._log = MagicMock()
+    dm_sym = np.array([np.eye(2), np.eye(2)])
+    dm_bs = np.array([np.eye(2), np.zeros((2, 2))])
+    w._broken_symmetry_guess = MagicMock(return_value=dm_bs)
+
+    mf = SimpleNamespace(e_tot=0.0, converged=False, max_cycle=50)
+    mf.make_rdm1 = lambda: dm_sym
+    kernel_calls = []
+
+    def kernel(dm0=None):
+        kernel_calls.append(dm0)
+        if len(kernel_calls) == 1:
+            mf.e_tot = -1.5  # lower but NOT converged
+            mf.converged = False
+        else:
+            mf.e_tot = -1.2  # higher, but CONVERGED!
+            mf.converged = True
+
+    mf.kernel = kernel
+    w._scan_point_scf(mf, MagicMock(), "UHF", dm_prev=dm_sym)
+    assert len(kernel_calls) == 2
+    assert mf.converged is True
+    assert mf.e_tot == pytest.approx(-1.2)
+
+
+# ---------------------------------------------------------------------------
+# 13. Relaxed scan: Coulson-Fischer re-optimization, fresh fallback,
+#     last_good_chk, and zero-norm angle guard
+# ---------------------------------------------------------------------------
+
+
+def test_relaxed_point_scf_fresh_fallback_and_no_revert_to_unconverged(monkeypatch):
+    mod = load_module(monkeypatch, "worker")
+    w = mod.PySCFWorker("", {"method": "UHF"})
+    w._log = MagicMock()
+    mf = SimpleNamespace(e_tot=0.0, converged=False, mo_coeff="x", mo_occ="y")
+    seeds = []
+
+    def fake_scan_scf(mf_arg, _mol, _method, dm):
+        seeds.append(dm)
+        if dm in ("opt", "prev"):
+            mf_arg.e_tot = -1.0
+            mf_arg.converged = False
+        else:
+            mf_arg.e_tot = -1.0
+            mf_arg.converged = True
+
+    w._scan_point_scf = fake_scan_scf
+    matched = w._relaxed_point_scf(mf, MagicMock(), "UHF", "prev", ("opt", -1.0))
+    assert seeds == ["opt", "prev", None]
+    assert matched is True
+    assert mf.converged is True
+
+
+def test_relaxed_scan_reoptimizes_on_lower_bs_solution_and_guards_unrelaxed(
+    monkeypatch, tmp_path
+):
+    mod = load_module(monkeypatch, "worker")
+    cfg = {
+        "job_type": "Relaxed Surface Scan",
+        "method": "UHF",
+        "basis": "sto-3g",
+        "spin": 1,
+        "break_symmetry": True,
+        "scan_params": {"type": "Dist", "atoms": [0, 1], "start": 2.5, "end": 2.5, "steps": 1},
+    }
+    w = mod.PySCFWorker("H 0 0 0\nH 0 0 2.5", cfg)
+    w.out_dir = str(tmp_path)
+    w._log = MagicMock()
+
+    mol0 = SimpleNamespace(
+        natm=2,
+        basis="sto-3g",
+        ecp={},
+        charge=0,
+        spin=0,
+        atom_coords=lambda unit="Bohr": np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 2.5]]),
+        atom_pure_symbol=lambda i: "H",
+        atom_symbol=lambda i: "H",
+    )
+    mol_eq = SimpleNamespace(
+        natm=2,
+        basis="sto-3g",
+        ecp={},
+        charge=0,
+        spin=0,
+        atom_coords=lambda unit="Bohr": np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 2.5]]),
+        atom_pure_symbol=lambda i: "H",
+        atom_symbol=lambda i: "H",
+    )
+
+    step_mf = SimpleNamespace(
+        chkfile="",
+        verbose=0,
+        e_tot=-0.9,
+        converged=True,
+        init_guess="minao",
+        make_rdm1=lambda: np.zeros((2, 2, 2)),
+    )
+    step_mf.reset = lambda m: step_mf
+
+    opt_calls = []
+
+    def fake_optimize(mf_arg, constraints=None, callback=None):
+        opt_calls.append(mf_arg.e_tot)
+        base = SimpleNamespace(make_rdm1=lambda: np.zeros((2, 2, 2)))
+        # First opt stayed on higher restricted state (-0.9); second opt relaxed on BS (-1.1)
+        e_opt = -0.9 if len(opt_calls) == 1 else -1.1
+        if callback:
+            callback({"g_scanner": SimpleNamespace(base=base), "energy": e_opt})
+        return True, mol_eq
+
+    scf_calls = [0]
+
+    def fake_scan_scf(mf_arg, _mol, _method, _dm):
+        scf_calls[0] += 1
+        # Pre-opt SCF = -0.9, post-first-opt SCF finds lower BS (-1.1), post-reopt SCF = -1.1
+        mf_arg.e_tot = -0.9 if scf_calls[0] == 1 else -1.1
+        mf_arg.converged = True
+
+    w._new_step_mf = lambda m, meth, func: step_mf
+    w._scan_point_scf = fake_scan_scf
+    w._align_to_start = lambda m_eq, _ref: m_eq
+    fake_geomopt = types.ModuleType("pyscf.geomopt.geometric_solver")
+    fake_geomopt.kernel = fake_optimize
+    monkeypatch.setitem(sys.modules, "pyscf.geomopt", types.ModuleType("pyscf.geomopt"))
+    monkeypatch.setitem(sys.modules, "pyscf.geomopt.geometric_solver", fake_geomopt)
+
+    results = {}
+    w.run_relaxed_scan(mol0, SimpleNamespace(chkfile="", e_tot=-1.0, converged=True, make_rdm1=lambda: np.zeros((2, 2, 2))), cfg["scan_params"], results)
+    assert len(opt_calls) == 2  # re-optimized once on the lower BS state!
+    assert results["scan_results"][0]["converged"] is True
+    assert results["scan_results"][0]["energy"] == pytest.approx(-1.1)
+
+
+def test_relaxed_scan_zero_norm_angle_guard_and_last_good_chk(monkeypatch, tmp_path):
+    mod = load_module(monkeypatch, "worker")
+    cfg = {
+        "job_type": "Relaxed Surface Scan",
+        "method": "RHF",
+        "basis": "sto-3g",
+        "spin": 1,
+        "scan_params": {"type": "Angle", "atoms": [0, 1, 2], "start": 100.0, "end": 110.0, "steps": 2},
+    }
+    w = mod.PySCFWorker("H 0 0 0\nO 1 0 0\nH 1 1 0", cfg)
+    w.out_dir = str(tmp_path)
+    w._log = MagicMock()
+
+    # Coincident atoms (0 and 1 at same position) in mol_eq -> zero-norm angle guard
+    mol0 = SimpleNamespace(
+        natm=3, basis="sto-3g", ecp={}, charge=0, spin=0,
+        atom_coords=lambda unit="Bohr": np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]),
+        atom_pure_symbol=lambda i: ("H", "O", "H")[i],
+        atom_symbol=lambda i: ("H", "O", "H")[i],
+    )
+    mol_eq = SimpleNamespace(
+        natm=3, basis="sto-3g", ecp={}, charge=0, spin=0,
+        atom_coords=lambda unit="Bohr": np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]),
+        atom_pure_symbol=lambda i: ("H", "O", "H")[i],
+        atom_symbol=lambda i: ("H", "O", "H")[i],
+    )
+    init_chk = tmp_path / "pyscf.chk"
+    init_chk.write_bytes(b"good-init")
+
+    step_idx = [0]
+    copied_sources = []
+    orig_copyfile = mod.shutil.copyfile
+
+    def track_copy(src, dst):
+        copied_sources.append(src)
+        return orig_copyfile(src, dst)
+
+    monkeypatch.setattr(mod.shutil, "copyfile", track_copy)
+
+    def new_step_mf(m, meth, func):
+        step_idx[0] += 1
+        mf_s = SimpleNamespace(chkfile="", verbose=0, e_tot=-1.0, converged=(step_idx[0] != 1), init_guess="minao", make_rdm1=lambda: np.eye(2))
+        mf_s.reset = lambda _m: mf_s
+        return mf_s
+
+    def write_step_chk(mf_a, _m, _meth, _dm):
+        if mf_a.chkfile:
+            with open(mf_a.chkfile, "wb") as fh:
+                fh.write(b"step-chk")
+
+    w._new_step_mf = new_step_mf
+    w._scan_point_scf = write_step_chk
+    w._align_to_start = lambda m_eq, _ref: m_eq
+    fake_geomopt = types.ModuleType("pyscf.geomopt.geometric_solver")
+    # Step 1 does NOT converge; step 2 must NOT copy scan_step_0.chk!
+    opt_conv_seq = iter([False, True])
+    fake_geomopt.kernel = lambda mf_a, constraints=None, callback=None: (next(opt_conv_seq), mol_eq)
+    monkeypatch.setitem(sys.modules, "pyscf.geomopt", types.ModuleType("pyscf.geomopt"))
+    monkeypatch.setitem(sys.modules, "pyscf.geomopt.geometric_solver", fake_geomopt)
+
+    results = {}
+    mf0 = SimpleNamespace(chkfile=str(init_chk), e_tot=-1.0, converged=True, make_rdm1=lambda: np.eye(2))
+    w.run_relaxed_scan(mol0, mf0, cfg["scan_params"], results)
+    # Coincident atoms fell back to target angle instead of NaN
+    assert math.isfinite(results["scan_results"][0]["value"])
+    assert results["scan_results"][0]["value"] == pytest.approx(100.0)
+    # Both steps seeded from init_chk because step 0 did not converge
+    assert copied_sources == [str(init_chk), str(init_chk)]
+
+
+# ---------------------------------------------------------------------------
+# 14. TDDFT complex osc, negative exc -> osc None, scalar nstates=1, _json_safe
+# ---------------------------------------------------------------------------
+
+
+def test_tddft_scalar_nstates_complex_osc_and_json_safe(monkeypatch, tmp_path):
+    mod = load_module(monkeypatch, "worker")
+    assert mod._json_safe(complex(2.5, 0.0)) == pytest.approx(2.5)
+    assert mod._json_safe(complex(2.5, 0.1)) is None
+    assert mod._json_safe(complex(float("nan"), 0.0)) is None
+
+    w = mod.PySCFWorker("", {})
+    w.out_dir = str(tmp_path)
+    w._log = MagicMock()
+
+    # Scalar nstates=1 with complex/int values
+    td_scalar = SimpleNamespace(
+        e=np.float64(0.15),
+        e_tot=np.float64(-0.85),
+        converged=True,
+        oscillator_strength=lambda: complex(0.25, 0.0),
+    )
+    rows1 = w._tddft_rows(td_scalar, e_ground=-1.0)
+    assert len(rows1) == 1
+    assert rows1[0]["oscillator_strength"] == pytest.approx(0.25)
+
+    # Complex oscillator strength and negative excitation energy -> osc = None
+    td_bad = SimpleNamespace(
+        e=np.array([-0.1, 0.2, 0.1 + 0.05j]),
+        e_tot=np.array([-1.1, -0.8, -0.9 + 0.05j]),
+        converged=[True, True, True],
+        oscillator_strength=lambda: [0.5, complex(0.1, 0.2), 0.3],
+    )
+    rows_bad = w._tddft_rows(td_bad, e_ground=-1.0)
+    assert rows_bad[0]["oscillator_strength"] is None  # negative exc_ev
+    assert rows_bad[1]["oscillator_strength"] is None  # complex osc
+    assert rows_bad[2]["oscillator_strength"] is None  # non-finite exc_ev
+    assert rows_bad[2]["energy_total"] is None
+    w._save_tddft(rows_bad)
+    txt = (tmp_path / "tddft_results.txt").read_text(encoding="utf-8")
+    assert txt.count("n/a") >= 6
+
+
+# ---------------------------------------------------------------------------
+# 15. Miscellaneous worker.py fixes: job_status metadata, antipodal rotations,
+#     _parse_spin_2s whitespace, _build_molecule single build, numerical Hessian
+#     chkfile clearing, LoadWorker charge & atom_pure_symbol, cube_geometry_note
+# ---------------------------------------------------------------------------
+
+
+def test_job_status_includes_scf_converged_and_scan_all_converged(monkeypatch, tmp_path):
+    mod = load_module(monkeypatch, "worker")
+    w = mod.PySCFWorker("", {"method": "RHF"})
+    w.out_dir = str(tmp_path)
+    w._log = MagicMock()
+    w.result_signal = MagicMock()
+    w.finished_signal = MagicMock()
+    mf = SimpleNamespace(
+        mo_energy=np.array([-1.0, 0.5]),
+        mo_occ=np.array([2.0, 0.0]),
+        mo_coeff=None,
+        converged=False,
+    )
+    results = {}
+    w._finish(mf, str(tmp_path / "pyscf.chk"), results)
+    assert results["scf_converged"] is False
+    status = json.loads((tmp_path / "job_status.json").read_text(encoding="utf-8"))
+    assert status["scf_converged"] is False
+
+    # Scan job_status includes all_converged
+    w_scan = mod.PySCFWorker(
+        "",
+        {
+            "job_type": "Rigid Scan",
+            "scan_params": {"type": "Dist", "atoms": [0, 1], "start": 1.0, "end": 2.0, "steps": 2},
+        },
+    )
+    w_scan.out_dir = str(tmp_path / "scan")
+    (tmp_path / "scan").mkdir()
+    w_scan.result_signal = MagicMock()
+    w_scan.finished_signal = MagicMock()
+    w_scan.run_rigid_scan = lambda mol, mf, params, res: res.update(
+        {"scan_results": [{"step": 1, "converged": True}, {"step": 2, "converged": False}]}
+    )
+    w_scan._run_scan_job(SimpleNamespace(natm=2), mf, "Rigid Scan")
+    scan_status = json.loads((tmp_path / "scan" / "job_status.json").read_text(encoding="utf-8"))
+    assert scan_status["status"] == "completed"
+    assert scan_status["all_converged"] is False
+
+
+def test_misc_worker_fixes_spin_rotations_build_hessian_load_and_cube_elements(monkeypatch):
+    mod = load_module(monkeypatch, "worker")
+
+    # _parse_spin_2s strips whitespace
+    assert mod.PySCFWorker("", {"spin": "  3 (Triplet)  "})._parse_spin_2s() == 2
+    assert mod.PySCFWorker("", {"spin": " 2 "})._parse_spin_2s() == 1
+
+    # count_proper_rotations handles antipodal/collinear pairs without warnings/NaN
+    import warnings
+
+    coords = np.array(
+        [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0]]
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sigma = mod.count_proper_rotations(["H"] * 4, coords, 0.02)
+    assert sigma == 8  # D4h square
+    assert not caught
+
+    # _build_molecule skips redundant mol.build() when gto.M returns _built=True
+    built_mol = SimpleNamespace(
+        _built=True,
+        build=MagicMock(),
+        symmetry=False,
+        natm=2,
+        nucprop={},
+        stdout=None,
+        verbose=4,
+    )
+    monkeypatch.setattr(mod.gto, "M", MagicMock(return_value=built_mol))
+    w = mod.PySCFWorker("H 0 0 0\nH 0 0 1", {"basis": "sto-3g"})
+    w._log = MagicMock()
+    w._build_molecule(MagicMock())
+    built_mol.build.assert_not_called()
+
+    # _numerical_hessian_obj clears base.chkfile
+    fd = MagicMock()
+    monkeypatch.setitem(sys.modules, "pyscf.tools", SimpleNamespace(finite_diff=fd))
+    monkeypatch.setitem(sys.modules, "pyscf.tools.finite_diff", fd)
+    scan = SimpleNamespace(base=SimpleNamespace(chkfile="pyscf.chk", conv_tol=1e-9, conv_tol_grad=None))
+    mf_fd = MagicMock()
+    mf_fd.grids.level = 3
+    mf_fd.nuc_grad_method.return_value.as_scanner.return_value = scan
+    w._numerical_hessian_obj(mf_fd, SimpleNamespace(natm=2))
+    assert scan.base.chkfile is None
+
+    # LoadWorker emits charge and uses atom_pure_symbol
+    lw = mod.LoadWorker("dummy.chk")
+    lw._stop_requested = False
+    mol_chk = SimpleNamespace(
+        natm=1,
+        charge=-2,
+        atom_coords=lambda unit="Ang": np.array([[0.0, 0.0, 0.0]]),
+        atom_pure_symbol=lambda i: "Fe",
+        atom_symbol=lambda i: "Fe1",
+    )
+    out = lw._load_checkpoint(
+        SimpleNamespace(chkfile=SimpleNamespace(load_mol=lambda _p: mol_chk)),
+        SimpleNamespace(chkfile=SimpleNamespace(load=lambda _p, _k: {})),
+    )
+    assert out["charge"] == -2
+    assert "Fe 0.000000" in out["loaded_xyz"]
+    assert "Fe1" not in out["loaded_xyz"]
+
+    # cube_geometry_note detects element mismatch when atomic_nums provided
+    rd_mol = MagicMock()
+    rd_mol.GetConformer.return_value.GetPositions.return_value = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    a1, a2 = MagicMock(), MagicMock()
+    a1.GetAtomicNum.return_value = 6
+    a2.GetAtomicNum.return_value = 8
+    rd_mol.GetAtoms.return_value = [a1, a2]
+    note = mod.cube_geometry_note(
+        np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]), rd_mol, atomic_nums=[7, 7]
+    )
+    assert note is not None and "elements" in note
+    assert (
+        mod.cube_geometry_note(
+            np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]), rd_mol, atomic_nums=[6, 8]
+        )
+        is None
+    )

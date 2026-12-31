@@ -1,12 +1,13 @@
-import contextlib
 import csv
 import glob
 import logging
+import math
 import os
 import re
 
 from PySide6.QtCore import Qt, QTimer, Slot
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QColorDialog,
     QComboBox,
     QDialog,
@@ -98,6 +99,7 @@ class VisTab(QWidget):
         self.last_out_dir = None
         self.optimized_xyz = None
         self._geom_source = ""  # where optimized_xyz comes from
+        self._loaded_charge = None
 
         # Visualizers
         self.visualizer = CubeVisualizer(self.context.get_main_window())
@@ -106,6 +108,7 @@ class VisTab(QWidget):
         self.freq_dock = None
         self.mode = "standard"
         self.loaded_file = None
+        self._selected_path = None
         self.color_p = "blue"
         self.color_n = "red"
 
@@ -320,6 +323,14 @@ class VisTab(QWidget):
         self.parent_dialog.log(msg)
 
     _HISTORY_LIMIT = 10
+    _AUX_RESULT_FILES = (
+        "freq_analysis.json",
+        "tddft_results.json",
+        "properties.json",
+        "scan_results.csv",
+        "scan_info.json",
+        "scan_trajectory.xyz",
+    )
 
     def _add_to_history(self, d):
         """Make d the newest history entry: a project reopen auto-loads the
@@ -339,7 +350,25 @@ class VisTab(QWidget):
             self._history_changed = True
         self.parent_dialog.update_internal_state()
 
-    def load_result_folder(self, path=None, update_structure=True, is_opt_job=False):
+    def load_result_folder(
+        self,
+        path=None,
+        update_structure=True,
+        is_opt_job=False,
+        allow_while_calculating=False,
+    ):
+        if not allow_while_calculating:
+            calc_worker = getattr(
+                getattr(self.parent_dialog, "calc_tab", None), "worker", None
+            )
+            if calc_worker is not None and calc_worker.isRunning():
+                QMessageBox.warning(
+                    self,
+                    "Busy",
+                    "A calculation is currently running. Wait for it to finish or "
+                    "stop it before loading another folder.",
+                )
+                return
         if self.load_worker is not None or self.prop_worker is not None:
             QMessageBox.warning(
                 self,
@@ -383,17 +412,20 @@ class VisTab(QWidget):
                 self._history_changed = False
             return
 
-        # Regular checkpoint-based loading
+        # Regular checkpoint-based loading (or auxiliary-only result folder)
         chk_path = os.path.join(d, "pyscf.chk")
         if not os.path.exists(chk_path):
             chk_path_alt = os.path.join(d, "checkpoint.chk")
             if os.path.exists(chk_path_alt):
                 chk_path = chk_path_alt
-            else:
+            elif not any(
+                os.path.exists(os.path.join(d, name))
+                for name in self._AUX_RESULT_FILES
+            ):
                 QMessageBox.warning(
                     self,
                     "Error",
-                    f"No checkpoint file (pyscf.chk) or scan results found in {d}",
+                    f"No checkpoint file (pyscf.chk) or result files found in {d}",
                 )
                 return
 
@@ -410,27 +442,39 @@ class VisTab(QWidget):
             QMessageBox.warning(self, "Busy", "A result is already loading.")
             return
 
-        self.load_worker = LoadWorker(chk_path)
+        worker = LoadWorker(chk_path)
+        self.load_worker = worker
         connect_queued(
-            self.load_worker.finished_signal,
+            worker.finished_signal,
             self.on_load_finished,
             self,
             (dict,),
-            cleanup=(self.load_worker.finished,),
+            cleanup=(worker.finished,),
         )
         connect_queued(
-            self.load_worker.error_signal,
-            self.parent_dialog.on_error,
+            worker.error_signal,
+            lambda err_msg, w=worker: self._on_worker_error(err_msg, w),
             self,
             (str,),
-            cleanup=(self.load_worker.finished,),
+            cleanup=(worker.finished,),
         )
-        self.load_worker.finished.connect(self._on_load_thread_finished)
+        worker.finished.connect(self._on_load_thread_finished)
 
         self.log(f"\nLoading result from: {d}...")
         self.parent_dialog.progress_bar.show()
-        guard_quit(self.load_worker)
-        self.load_worker.start()
+        guard_quit(worker)
+        worker.start()
+
+    def _on_worker_error(self, err_msg, worker=None):
+        if (
+            getattr(self.parent_dialog, "closing", False) is True
+            or getattr(worker, "_stop_requested", False) is True
+        ):
+            return
+        try:
+            self.parent_dialog.on_error(err_msg, worker=worker)
+        except TypeError:
+            self.parent_dialog.on_error(err_msg)
 
     def load_scan_results(self, result_dir, update_structure=True):
         """Load scan results from a folder without checkpoint file."""
@@ -516,17 +560,7 @@ class VisTab(QWidget):
 
         try:
             # Cleanup
-            if self.freq_vis:
-                _teardown(self.freq_vis.cleanup, "freq_vis.cleanup")
-                self.freq_vis = None
-
-            if self.freq_dock:
-                with contextlib.suppress(*_GONE):
-                    mw = self.context.get_main_window()
-                    mw.removeDockWidget(self.freq_dock)
-                    self.freq_dock.deleteLater()
-                    self.freq_dock = None
-
+            self.close_freq_window()
             self.clear_3d_actors()
             self.visualizer = None
             self.mapped_visualizer = None
@@ -540,6 +574,7 @@ class VisTab(QWidget):
         self.freq_data = None
         self.thermo_data = None
         self.optimized_xyz = None
+        self._loaded_charge = result_data.get("charge")
         self.parent_dialog.optimized_xyz = None
         for button in (
             self.btn_show_diagram,
@@ -549,6 +584,7 @@ class VisTab(QWidget):
         ):
             button.setEnabled(False)
         self.loaded_file = None
+        self._selected_path = None
         self.vis_controls.setEnabled(False)
         self.mapped_group.hide()
         self.close_result_windows()
@@ -585,7 +621,9 @@ class VisTab(QWidget):
             full_path = os.path.abspath(self.last_out_dir)
             folder_name = os.path.basename(full_path)
             where = f"{folder_name} ({full_path})"
-        self._geom_source = f"optimized from {where}"
+        self._geom_source = (
+            f"optimized from {where}" if is_opt else f"loaded from {where}"
+        )
         problem = self._job_problem(result_data.get("job_status"))
         if problem:
             self._geom_source = f"{where}, {problem}"
@@ -617,14 +655,30 @@ class VisTab(QWidget):
             self.log(f"Found {len(cubes)} existing visualization files.")
             self.disable_existing_analysis_items(cubes)
 
-        if result_data.get("dipole_total_debye") is not None:
+        dipole = result_data.get("dipole_total_debye")
+        if dipole is not None:
+            dip_txt = (
+                f"{dipole:.4f} Debye"
+                if isinstance(dipole, (int, float))
+                and not isinstance(dipole, bool)
+                and math.isfinite(dipole)
+                else "n/a"
+            )
             charges = result_data.get("mulliken_charges") or []
             symbols = result_data.get("atom_symbols") or ["?"] * len(charges)
             q_txt = ", ".join(
-                f"{s}{i + 1} {q:+.3f}" for i, (s, q) in enumerate(zip(symbols, charges))
+                f"{s}{i + 1} "
+                + (
+                    f"{q:+.3f}"
+                    if isinstance(q, (int, float))
+                    and not isinstance(q, bool)
+                    and math.isfinite(q)
+                    else "n/a"
+                )
+                for i, (s, q) in enumerate(zip(symbols, charges))
             )
             self.log(
-                f"Dipole moment: {result_data['dipole_total_debye']:.4f} Debye"
+                f"Dipole moment: {dip_txt}"
                 + (f" | Mulliken: {q_txt}" if q_txt else "")
             )
 
@@ -635,9 +689,9 @@ class VisTab(QWidget):
         self.parent_dialog.save_settings()
 
         should_update_geom = getattr(self, "loading_update_struct", True)
-        if is_opt and should_update_geom and self.optimized_xyz:
+        if should_update_geom and self.optimized_xyz:
             not_applied = None
-            if is_new_opt:
+            if is_opt and is_new_opt:
                 # update_geometry replaces a molecule with other atoms.
                 if not has_atoms_of_xyz(
                     self.context.current_molecule, self.optimized_xyz
@@ -647,11 +701,16 @@ class VisTab(QWidget):
                 not_applied = problem
             if not_applied:
                 should_update_geom = False
-                self.log(
-                    f"The structure in the editor was kept: {not_applied}. Use "
-                    "'Load Optimized Structure' to replace it with the geometry of "
-                    "this result, which its orbitals and cubes belong to."
-                )
+                if is_opt:
+                    self.log(
+                        f"The structure in the editor was kept: {not_applied}. Use "
+                        "'Load Optimized Structure' to replace it with the geometry of "
+                        "this result, which its orbitals and cubes belong to."
+                    )
+                else:
+                    self.log(
+                        f"The structure in the editor was kept: {not_applied}."
+                    )
                 self.lbl_struct_source.setText(
                     f"Structure Source: {self.parent_dialog.struct_source} "
                     f"[{folder_name} not loaded: {not_applied}]"
@@ -664,13 +723,11 @@ class VisTab(QWidget):
                     or getattr(self.parent_dialog, "closing", False) is True
                 ):
                     return
-                # Strict Check: ONLY update source if it is an optimization result
                 # Clear pending flag
                 self._pending_is_opt = False
 
+                self._show_geom_source()
                 if is_opt:
-                    self._show_geom_source()
-
                     # Ensure project is marked as modified so settings are saved
                     self.context.mark_project_modified()
 
@@ -694,7 +751,11 @@ class VisTab(QWidget):
                     self.log(f"Warning during finalize_load: {e}")
                     logger.exception("finalize_load error")
 
-            self.log("Optimized geometry loaded automatically.")
+            self.log(
+                "Optimized geometry loaded automatically."
+                if is_opt
+                else "Structure loaded automatically."
+            )
             QTimer.singleShot(100, update_and_finalize)
 
         else:
@@ -760,16 +821,7 @@ class VisTab(QWidget):
         self.parent_dialog.progress_bar.hide()
 
     def finalize_load(self, result_data, cubes=None):
-        if self.freq_vis:
-            with contextlib.suppress(*_GONE):
-                self.freq_vis.cleanup()
-                self.freq_vis = None
-
-        if self.freq_dock:
-            with contextlib.suppress(*_GONE):
-                self.freq_dock.close()
-                self.freq_dock.deleteLater()
-            self.freq_dock = None
+        self.close_freq_window()
 
         if getattr(self, "scan_dlg", None) is not None and self.scan_dlg:
             _teardown(self.scan_dlg.close, "scan_dlg.close")
@@ -1065,16 +1117,24 @@ class VisTab(QWidget):
         if not cube_files:
             return
         basenames = [os.path.basename(f).lower() for f in cube_files]
+        basename_set = set(basenames)
+        has_esp_pair = any(
+            (m := re.fullmatch(r"esp(_\d+)?\.cube", bn))
+            and f"density{m.group(1) or ''}.cube" in basename_set
+            for bn in basename_set
+        )
         for i in range(self.orb_list.count()):
             item = self.orb_list.item(i)
             task_data = item.data(Qt.ItemDataRole.UserRole)
             should_disable = False
 
             if task_data == "ESP":
-                if "esp.cube" in basenames and "density.cube" in basenames:
+                if has_esp_pair:
                     should_disable = True
             elif task_data and task_data != "ESP":
-                should_disable = self._task_has_cube(task_data, basenames)
+                should_disable = self._task_has_cube(
+                    task_data, basenames, mo_data=getattr(self, "mo_data", None)
+                )
 
             if should_disable:
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
@@ -1085,8 +1145,73 @@ class VisTab(QWidget):
     # with "_<n>" appended when the name was already taken.
     _ORBITAL_CUBE = re.compile(r"^(\d+)([ab]?)_(.+?)(?:_\d+)?\.cube$")
 
+    @staticmethod
+    def _normalize_rel_label(text):
+        """Canonicalize equivalent relative orbital labels:
+        HOMO-0 / LUMO-1 -> HOMO, LUMO+0 / HOMO+1 -> LUMO, SOMO-0 -> SOMO, etc."""
+        clean = text.upper().replace(" ", "")
+        m = re.fullmatch(r"(HOMO|LUMO|SOMO)([+-]\d+)?", clean)
+        if not m:
+            return clean
+        name = m.group(1)
+        offset = int(m.group(2) or 0)
+        if name == "SOMO":
+            return "SOMO" if offset == 0 else f"SOMO{offset:+d}"
+        if name == "HOMO":
+            if offset == 0:
+                return "HOMO"
+            if offset < 0:
+                return f"HOMO{offset}"
+            return "LUMO" if offset == 1 else f"LUMO+{offset - 1}"
+        # LUMO
+        if offset == 0:
+            return "LUMO"
+        if offset > 0:
+            return f"LUMO+{offset}"
+        return "HOMO" if offset == -1 else f"HOMO{offset + 1}"
+
     @classmethod
-    def _task_has_cube(cls, task_data, basenames):
+    def _resolve_task_mo_index(cls, search_label, spin, mo_data):
+        """Return 1-based MO index for a relative orbital label using mo_data, or None."""
+        if not mo_data:
+            return None
+        occ = mo_data.get("occupations")
+        if occ is None or len(occ) == 0:
+            return None
+        scf_type = mo_data.get("type", "RHF")
+        if isinstance(occ[0], (list, tuple)):
+            channel = 1 if spin == "b" and len(occ) > 1 else 0
+            target = occ[channel]
+        else:
+            target = occ
+        if not target:
+            return None
+        homo_idx = -1
+        for i, o in enumerate(target):
+            if o > 0.1:
+                homo_idx = i
+        lumo_idx = homo_idx + 1
+        if scf_type in ("ROKS", "ROHF") and PropertyWorker is not None:
+            try:
+                labels = [
+                    PropertyWorker.relative_label(i, homo_idx, lumo_idx, target)
+                    for i in range(len(target))
+                ]
+            except (TypeError, ValueError, AttributeError):
+                return None
+            if search_label in labels:
+                return labels.index(search_label) + 1
+            return None
+        norm = cls._normalize_rel_label(search_label)
+        m = re.fullmatch(r"(HOMO|LUMO)([+-]\d+)?", norm)
+        if not m:
+            return None
+        base = homo_idx if m.group(1) == "HOMO" else lumo_idx
+        idx = base + int(m.group(2) or 0)
+        return idx + 1 if 0 <= idx < len(target) else None
+
+    @classmethod
+    def _task_has_cube(cls, task_data, basenames, mo_data=None):
         """True when one of basenames (lower-case) is the cube of the orbital
         task task_data ("MO 5_HOMO_A", "LUMO+1_B", "LUMO", "SpinDensity"...)."""
         search_label = task_data.upper().replace(" ", "")
@@ -1099,12 +1224,18 @@ class VisTab(QWidget):
         # for a restricted result.
         spins = (spin,) if spin else ("", "a")
         mo_prefix_match = re.match(r"^MO(\d+)", search_label)
-        if mo_prefix_match:
-            # anchor to leading MO<digits>; blanket replace ate "MO" in HOMO/LUMO.
-            # The index identifies the orbital whatever its label (the worker
-            # names a singly occupied orbital SOMO, not HOMO).
+        hash_prefix_match = re.match(r"^#(\d+)$", search_label)
+        if mo_prefix_match or hash_prefix_match:
+            # anchor to leading MO<digits> (1-based) or #<digits> (0-based);
+            # blanket replace ate "MO" in HOMO/LUMO. The index identifies the
+            # orbital whatever its label (the worker names a singly occupied
+            # orbital SOMO, not HOMO).
             try:
-                mo_idx = int(mo_prefix_match.group(1))
+                mo_idx = (
+                    int(mo_prefix_match.group(1))
+                    if mo_prefix_match
+                    else int(hash_prefix_match.group(1)) + 1
+                )
             except ValueError as _e:
                 logger.warning("unparseable MO task %r: %s", task_data, _e)
                 return False
@@ -1126,9 +1257,15 @@ class VisTab(QWidget):
                     if stem_norm == search_label:
                         return True
             return False
+        norm_label = cls._normalize_rel_label(search_label)
+        mo_idx = cls._resolve_task_mo_index(norm_label, spin, mo_data)
         for bn in basenames:
             m = cls._ORBITAL_CUBE.match(bn)
-            if m and m.group(2) in spins and m.group(3).upper() == search_label:
+            if not m or m.group(2) not in spins:
+                continue
+            if mo_idx is not None and int(m.group(1)) == mo_idx:
+                return True
+            if cls._normalize_rel_label(m.group(3)) == norm_label:
                 return True
         return False
 
@@ -1157,14 +1294,14 @@ class VisTab(QWidget):
                 "Busy",
                 "Please wait for the calculation or result load to finish.",
             )
-            return
+            return False
         if not self.chkfile_path:
-            return
+            return False
         if not os.path.exists(self.chkfile_path):
             QMessageBox.warning(
                 self, "Error", f"Checkpoint file missing at: {self.chkfile_path}"
             )
-            return
+            return False
         if self.prop_worker is not None:
             # Without this guard, a second call (e.g. from double-clicking an
             # orbital in the Energy Diagram while the button-triggered
@@ -1174,7 +1311,7 @@ class VisTab(QWidget):
             QMessageBox.warning(
                 self, "Busy", "An orbital/property analysis is already running."
             )
-            return
+            return False
 
         self.log(f"Starting Analysis for: {', '.join(tasks)}...")
         if not out_d:
@@ -1184,49 +1321,56 @@ class VisTab(QWidget):
             if not out_d:
                 out_d = self.parent_dialog.out_dir_edit.text()
 
-        self.prop_worker = PropertyWorker(self.chkfile_path, tasks, out_d)
+        worker = PropertyWorker(self.chkfile_path, tasks, out_d)
+        self.prop_worker = worker
         connect_queued(
-            self.prop_worker.log_signal,
+            worker.log_signal,
             self.log,
             self,
             (str,),
-            cleanup=(self.prop_worker.finished,),
+            cleanup=(worker.finished,),
         )  # Direct log
         connect_queued(
-            self.prop_worker.finished_signal,
+            worker.finished_signal,
             self.on_prop_finished,
             self,
-            cleanup=(self.prop_worker.finished,),
+            cleanup=(worker.finished,),
         )
         connect_queued(
-            self.prop_worker.error_signal,
-            self.parent_dialog.on_error,
+            worker.error_signal,
+            lambda err_msg, w=worker: self._on_worker_error(err_msg, w),
             self,
             (str,),
-            cleanup=(self.prop_worker.finished,),
+            cleanup=(worker.finished,),
         )
         connect_queued(
-            self.prop_worker.result_signal,
+            worker.result_signal,
             self.on_prop_results,
             self,
             (dict,),
-            cleanup=(self.prop_worker.finished,),
+            cleanup=(worker.finished,),
         )
-        self.prop_worker.finished.connect(self._on_prop_thread_finished)
+        worker.finished.connect(self._on_prop_thread_finished)
 
         self.btn_run_analysis.setEnabled(False)
         self.parent_dialog.progress_bar.show()
-        guard_quit(self.prop_worker)
-        self.prop_worker.start()
+        guard_quit(worker)
+        worker.start()
+        return True
 
     def generate_specific_orbital(self, index, label=None, spin_suffix=""):
         # index is 0-based index of the orbital
         # task string format: #<index><suffix>
         task = f"#{index}{spin_suffix}"
-        self.run_specific_analysis([task])
+        return self.run_specific_analysis([task])
 
     @Slot()
     def on_prop_finished(self):
+        if (
+            getattr(self.parent_dialog, "closing", False) is True
+            or getattr(self.prop_worker, "_stop_requested", False) is True
+        ):
+            return
         self.log("\nAnalysis Finished.")
 
     @Slot()
@@ -1316,10 +1460,13 @@ class VisTab(QWidget):
         try:
             if not item:
                 return
-            if item.toolTip() and item.toolTip() == getattr(
-                self, "_selected_path", None
+            if (
+                item.toolTip()
+                and item.toolTip() == getattr(self, "_selected_path", None)
+                and getattr(self, "loaded_file", None) is not None
             ):
                 if not self._visualization_shown():
+                    self.clear_3d_actors()
                     self._redraw_surface()
                 return
             self.on_file_selected(item)
@@ -1333,6 +1480,7 @@ class VisTab(QWidget):
         path = item.toolTip()
         self._selected_path = path
         if not path or not os.path.exists(path):
+            self._selected_path = None
             if path:
                 self.log(f"Visualization file not found: {path}")
             return
@@ -1356,22 +1504,30 @@ class VisTab(QWidget):
                 if self.switch_to_mapped_mode(surf_file, prop_file) is False:
                     # The pair is unusable (logged): show the ESP cube alone
                     self.log(f"Showing {basename} as isosurfaces instead.")
+                    self._selected_path = path
                     self.switch_to_standard_mode(path)
             else:
                 self.switch_to_standard_mode(path)
         except Exception as e:  # noqa: BLE001 -- Qt slot: an escaping exception aborts the host app (PySide6)
             self.log(f"Error loading visualization file: {e}")
             try:
+                self._selected_path = path
                 self.switch_to_standard_mode(path)
             except Exception as e2:  # noqa: BLE001 -- Qt slot: see above
+                self._selected_path = None
+                self.loaded_file = None
                 self.log(f"Error loading visualization file: {e2}")
 
     def _warn_if_moved(self, visualizer):
         """Say that the surface just drawn does not lie on the editor's
         molecule."""
-        note = cube_geometry_note(
-            getattr(visualizer, "atom_coords", None), self.context.current_molecule
-        )
+        coords = getattr(visualizer, "atom_coords", None)
+        mol = self.context.current_molecule
+        atomic_nums = getattr(visualizer, "atom_nums", None)
+        try:
+            note = cube_geometry_note(coords, mol, atomic_nums=atomic_nums)
+        except TypeError:
+            note = cube_geometry_note(coords, mol)
         if note:
             self.log(f"WARNING: {note}")
             self.context.show_status_message(note, 8000)
@@ -1409,6 +1565,7 @@ class VisTab(QWidget):
                 + (f": {err}" if isinstance(err, str) and err else ".")
             )
             self.loaded_file = None
+            self._selected_path = None
             self.vis_controls.setEnabled(False)
             return False
         note = getattr(self.visualizer, "load_note", None)
@@ -1450,8 +1607,11 @@ class VisTab(QWidget):
                 f"{os.path.basename(surf_file)}"
                 + (f": {err}" if isinstance(err, str) and err else ".")
             )
+            self.loaded_file = None
+            self._selected_path = None
             self.mapped_group.hide()
             return False
+        self.loaded_file = prop_file
         note = getattr(self.mapped_visualizer, "load_note", None)
         if isinstance(note, str) and note:
             self.log(note)
@@ -1557,16 +1717,19 @@ class VisTab(QWidget):
         plotter = getattr(getattr(mw, "view_3d_manager", None), "plotter", None)
         if plotter is not None:
             for name in ("pyscf_iso_p", "pyscf_iso_n", "pyscf_mapped"):
-                _teardown(lambda n=name: plotter.remove_actor(n), f"remove {name}")
+                _teardown(
+                    lambda n=name: plotter.remove_actor(n, render=False),
+                    f"remove {name}",
+                )
             for vis in (self.visualizer, self.mapped_visualizer):
                 if vis:
-                    _teardown(vis.clear_actors, "clear_actors")
-            if not self.parent_dialog.closing:
+                    _teardown(lambda v=vis: v.clear_actors(), "clear_actors")
+            if getattr(self.parent_dialog, "closing", False) is not True:
                 _teardown(plotter.render, "render")
 
         if self.freq_vis:
             _teardown(self.freq_vis.cleanup, "freq_vis.cleanup")
-            if not self.parent_dialog.closing:
+            if getattr(self.parent_dialog, "closing", False) is not True:
                 _teardown(self.freq_vis.restore_view, "freq_vis.restore_view")
 
     def load_optimized_geometry(self):
@@ -1582,7 +1745,14 @@ class VisTab(QWidget):
         # The frequency window belongs to the old molecule: close it (dock
         # included), not just drop the visualizer reference.
         self.close_freq_window()
-        update_molecule_from_xyz(self.context, xyz)
+        charge = getattr(self, "_loaded_charge", None)
+        if charge is not None:
+            try:
+                update_molecule_from_xyz(self.context, xyz, charge=charge)
+            except TypeError:
+                update_molecule_from_xyz(self.context, xyz)
+        else:
+            update_molecule_from_xyz(self.context, xyz)
         eam = getattr(self.context.get_main_window(), "edit_actions_manager", None)
         if hasattr(eam, "push_undo_state"):
             _teardown(eam.push_undo_state, "push_undo_state")
@@ -1613,7 +1783,14 @@ class VisTab(QWidget):
             name, offset = re.match(r"^([A-Z]+)([-+]\d+)?$", text.upper()).groups()
             offset = int(offset or 0)
             wanted = f"{name}{offset:+d}" if offset else name
-            idx = labels.index(wanted) if wanted in labels else -1
+            if wanted in labels:
+                idx = labels.index(wanted)
+            elif (
+                (name == "HOMO" and offset > 0) or (name == "LUMO" and offset < 0)
+            ) and name in labels:
+                idx = labels.index(name) + offset
+            else:
+                idx = -1
         if not 0 <= idx < len(labels):
             return "", ""
         return f"MO {idx + 1}_{labels[idx]}", f"{labels[idx]} (Index {idx + 1})"
@@ -1664,6 +1841,21 @@ class VisTab(QWidget):
             return
 
         match = re.match(r"^(\d+)([aAbB])$", text)
+        scf_type = self.mo_data.get("type", "RHF") if self.mo_data else None
+        if (
+            match
+            and open_shell is None
+            and self.mo_data
+            and scf_type not in ("UHF", "UKS")
+        ):
+            QMessageBox.warning(
+                self,
+                "Invalid Input",
+                f"Spin suffix '{match.group(2)}' is only valid for open-shell "
+                f"(UHF/UKS) calculations; enter '{match.group(1)}' instead.",
+            )
+            return
+
         if open_shell:
             task_data, display_label = open_shell
         elif match:
@@ -1684,10 +1876,8 @@ class VisTab(QWidget):
                         target = occ[0] if isinstance(occ[0], (list, tuple)) else occ
                         homo_i = -1
                         for i, o in enumerate(target):
-                            if o > 0.5:
+                            if o > 0.1:
                                 homo_i = i
-                            else:
-                                break
 
                         comp_idx = idx - 1
                         if comp_idx <= homo_i:
@@ -1702,12 +1892,13 @@ class VisTab(QWidget):
                 except (TypeError, IndexError, KeyError) as _e:
                     logger.warning("could not label MO %s: %s", idx, _e)
         else:
-            task_data = text.upper().replace(" ", "")
-            display_label = task_data
+            norm_label = self._normalize_rel_label(text)
+            task_data = norm_label
+            display_label = norm_label
         if (
             not match
             and self.mo_data
-            and self.mo_data.get("type") in ("UHF", "UKS")
+            and scf_type in ("UHF", "UKS")
         ):
             display_label += " (Alpha)"  # what a task without a spin means
 
@@ -1801,6 +1992,7 @@ class VisTab(QWidget):
         layout.addWidget(QLabel(f"Thermodynamic Properties ({conditions})"))
 
         table = QTableWidget()
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         table.setColumnCount(3)
         table.setHorizontalHeaderLabels(["Property", "Value", "Unit"])
 
@@ -1831,11 +2023,16 @@ class VisTab(QWidget):
             if exact is not None:
                 table.exact_values[(row, 1)] = exact
 
+        def default_unit(key, in_order=False):
+            if key.startswith(("S_", "Cv_", "Cp_")):
+                return "Eh/K"
+            return "Eh" if in_order else ""
+
         row = 0
         for k in order:
             if k in data:
                 val, unit = flatten_value(data[k])
-                add_row(row, k, val, unit or "Eh")
+                add_row(row, k, val, unit or default_unit(k, in_order=True))
                 row += 1
 
         for k, v in data.items():
@@ -1843,7 +2040,7 @@ class VisTab(QWidget):
                 # A linear molecule's infinite rotational constant is stored
                 # as null (JSON has no inf).
                 val, unit = flatten_value(v, "inf" if k == "rot_const" else None)
-                add_row(row, k, val, unit or "")
+                add_row(row, k, val, unit or default_unit(k, in_order=False))
                 row += 1
 
         table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -1919,7 +2116,12 @@ class VisTab(QWidget):
             # Only an optimization replaces the editor structure: a single
             # point keeps whatever the user drew while it ran.
             is_opt = bool(result_data.get("optimized_xyz"))
-            self.load_result_folder(out_dir, update_structure=is_opt, is_opt_job=is_opt)
+            self.load_result_folder(
+                out_dir,
+                update_structure=is_opt,
+                is_opt_job=is_opt,
+                allow_while_calculating=True,
+            )
 
     @staticmethod
     def _is_optimization_folder(folder):
@@ -1941,13 +2143,25 @@ class VisTab(QWidget):
 
     def close_freq_window(self):
         """Close frequency visualization dock/window if open."""
-        if self.freq_vis is not None:
-            _teardown(self.freq_vis.cleanup, "freq_vis.cleanup")
-        if getattr(self, "freq_dock", None) is not None and self.freq_dock:
-            _teardown(self.freq_dock.close, "freq_dock.close")
-            _teardown(self.freq_dock.deleteLater, "freq_dock.deleteLater")
-        self.freq_dock = None
+        vis = getattr(self, "freq_vis", None)
+        dock = getattr(self, "freq_dock", None)
         self.freq_vis = None
+        self.freq_dock = None
+        if vis is not None:
+            _teardown(vis.cleanup, "freq_vis.cleanup")
+            if getattr(self.parent_dialog, "closing", False) is not True:
+                _teardown(vis.restore_view, "freq_vis.restore_view")
+        if dock is not None:
+            try:
+                mw = self.context.get_main_window() if self.context else None
+            except _GONE:
+                mw = None
+            if mw is not None and hasattr(mw, "removeDockWidget"):
+                _teardown(
+                    lambda: mw.removeDockWidget(dock), "mw.removeDockWidget"
+                )
+            _teardown(dock.close, "freq_dock.close")
+            _teardown(dock.deleteLater, "freq_dock.deleteLater")
 
     def close_result_windows(self):
         for name in ("scan_dlg", "tddft_dlg", "energy_dlg"):

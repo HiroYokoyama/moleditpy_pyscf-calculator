@@ -1,7 +1,7 @@
 # First-party code: GPLv3 with the permission in GEOMETRIC_EXCEPTION.
 # Separately installed dependencies retain their own license terms.
 PLUGIN_NAME = "PySCF Calculator"
-PLUGIN_VERSION = "5.1.7"
+PLUGIN_VERSION = "5.1.8"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = "Perform PySCF quantum chemistry calculations directly in MoleditPy. Features: Single Point Energy (RHF/UHF/DFT), Geometry Optimization (GeomeTRIC/Berny), Frequency Analysis, and interactive 3D visualization of Molecular Orbitals (HOMO/LUMO) and Electrostatic Potential (ESP) mapped on Density surfaces."
 PLUGIN_DEPENDENCIES = ["pyscf", "geometric", "numpy"]
@@ -15,8 +15,16 @@ PLUGIN_SUPPORTED_OS = ["macOS", "Linux", "WSL"]  # pyscf has no native Windows s
 
 from .gui import PySCFDialog, follow_save_as
 
+
+class _SettingsStore(dict):
+    """Settings dict that reports itself visible to MoleditPy's window registry."""
+
+    def isVisible(self):
+        return True
+
+
 # Global settings state (persisted in project file)
-PLUGIN_SETTINGS = {}
+PLUGIN_SETTINGS = _SettingsStore()
 
 
 def initialize(context):
@@ -30,7 +38,16 @@ def initialize(context):
     if not isinstance(kept, dict):
         kept = getattr(context.get_window("dialog"), "settings", None)
     if isinstance(kept, dict):
-        PLUGIN_SETTINGS = kept
+        if callable(getattr(kept, "isVisible", None)):
+            PLUGIN_SETTINGS = kept
+        else:
+            PLUGIN_SETTINGS = _SettingsStore(kept)
+            dlg = context.get_window("dialog")
+            if dlg is not None and getattr(dlg, "settings", None) is kept:
+                dlg.settings = PLUGIN_SETTINGS
+                calc_tab = getattr(dlg, "calc_tab", None)
+                if calc_tab is not None and getattr(calc_tab, "settings", None) is kept:
+                    calc_tab.settings = PLUGIN_SETTINGS
     context.register_window("settings", PLUGIN_SETTINGS)
 
     # --- Persistence Logic ---
@@ -80,7 +97,10 @@ def initialize(context):
         # 2. Reset Dialog UI (View)
         dlg = context.get_window("dialog")
         if dlg is not None and hasattr(dlg, "on_document_reset"):
-            dlg.on_document_reset()
+            try:
+                dlg.on_document_reset()
+            except RuntimeError:  # the dialog's widgets are already gone
+                pass
 
     context.register_document_reset_handler(handle_reset)
 
@@ -95,6 +115,8 @@ def initialize(context):
                 if hidden:
                     dlg.show()
                     dlg.apply_pending_settings()
+                    if hasattr(dlg, "_run_deferred_auto_detect"):
+                        dlg._run_deferred_auto_detect()
                 if hidden or dlg.isVisible():
                     dlg.raise_()
                     dlg.activateWindow()

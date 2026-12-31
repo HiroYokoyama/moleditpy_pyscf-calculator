@@ -60,10 +60,15 @@ def _install_stubs():
         class ResizeMode:
             Stretch = 1
 
+    class _QAbstractItemView:
+        class EditTrigger:
+            NoEditTriggers = 0
+
     qt_widgets = types.ModuleType("PySide6.QtWidgets")
     qt_widgets.QDialog = _QDialog
     qt_widgets.QWidget = _QWidget
     qt_widgets.QHeaderView = _QHeaderView
+    qt_widgets.QAbstractItemView = _QAbstractItemView
 
     for name in [
         "QVBoxLayout",
@@ -181,7 +186,9 @@ class TestTddftTable(unittest.TestCase):
             if orig_msg is not None:
                 tddft_mod.QMessageBox.information = orig_msg
 
-        mock_file.assert_called_with("/fake/path.csv", "w", newline="")
+        mock_file.assert_called_with(
+            "/fake/path.csv", "w", newline="", encoding="utf-8"
+        )
         # CSV content includes headers and data
         handle = mock_file()
         handle.write.assert_any_call(
@@ -231,6 +238,22 @@ class TestTddftTable(unittest.TestCase):
 
         self.assertEqual(table.results, self.mock_results)
         mock_table.return_value.setColumnCount.assert_called_with(6)
+        mock_table.return_value.setEditTriggers.assert_called_with(
+            tddft_mod.QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+
+    def test_missing_keys_show_na_not_zero(self):
+        rows = [{"state": 1, "converged": True}]
+        with patch.object(tddft_mod, "QTableWidgetItem") as MockItem:
+            table = TddftTable.__new__(TddftTable)
+            table.results = rows
+            table.table = MagicMock()
+            table.populate()
+            args = [c[0][0] for c in MockItem.call_args_list if c[0]]
+            # excitation_energy_ev, wavelength_nm, oscillator_strength, energy_total -> all "n/a"
+            self.assertEqual(args.count("n/a"), 4)
+            self.assertNotIn("0.0000", args)
+            self.assertNotIn("0.000000", args)
 
 
 if __name__ == "__main__":

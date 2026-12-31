@@ -549,3 +549,58 @@ def test_optimization_folder_without_status_is_applied(dialog, app, context, tmp
     tab = _load(dialog, app, tmp_path)
     assert context.current_molecule is not before
     assert "optimized from job_4" in tab.lbl_struct_source.text()
+
+
+def test_settings_window_survives_drop_hidden_windows_on_reload(
+    host, plugin, context, app, monkeypatch, tmp_path
+):
+    """MoleditPy's _drop_hidden_windows() calls isVisible() on every registered
+    window. PLUGIN_SETTINGS must report visible so reload never drops or crashes."""
+    settings_win = context.get_window("settings")
+    assert isinstance(settings_win, dict)
+    assert settings_win.isVisible() is True
+
+    host.open_project({"method": "UHF"}, tmp_path / "p.pmeprj")
+    app.processEvents()
+    _reload_plugin(host, plugin, context, monkeypatch, tmp_path)
+    reloaded_settings = context.get_window("settings")
+    assert isinstance(reloaded_settings, dict)
+    assert reloaded_settings.isVisible() is True
+    assert host.save()["method"] == "UHF"
+
+
+def test_closing_dialog_updates_already_stored_charge_and_spin(
+    host, app, tmp_path
+):
+    """When charge/spin were already stored (e.g. saved project), edits made
+    before closing the dialog must survive reopening instead of reverting."""
+    host.open_project(
+        {"charge": "0", "spin": "1 (Singlet)"}, tmp_path / "charged.pmeprj"
+    )
+    app.processEvents()
+    tab = host.dialog().calc_tab
+    tab.charge_input.setCurrentText("-1")
+    tab.spin_input.setCurrentText("2 (Doublet)")
+    host.dialog().close()
+    host.menu()
+    app.processEvents()
+    reopened = host.dialog().calc_tab
+    assert reopened.charge_input.currentText() == "-1"
+    assert reopened.spin_input.currentText() == "2 (Doublet)"
+
+
+def test_hidden_dialog_auto_detects_after_document_reset_when_reshown(
+    host, app, context
+):
+    from rdkit import Chem
+
+    dlg = host.dialog()
+    dlg.reject()  # Esc hides without closeEvent
+    assert not dlg.isVisible()
+    host.reset()
+    context.current_molecule = Chem.MolFromXYZBlock("1\nH\nH 0 0 0\n")
+    host.menu()
+    app.processEvents()
+    assert dlg.isVisible()
+    assert dlg.calc_tab.spin_input.currentText() == "2 (Doublet)"
+    assert dlg.calc_tab.method_combo.currentText() == "UKS"

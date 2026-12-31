@@ -67,6 +67,25 @@ def _check():
 
 
 class TestGraphTooltip(unittest.TestCase):
+    def test_point_under_mouse_guards_none_event_or_coords(self):
+        spec = importlib.util.spec_from_file_location("graph_tooltip_unit", _MODULE)
+        tooltip = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tooltip)
+
+        class _ExplodingScatter:
+            def contains(self, event):
+                raise AssertionError("contains() must not be called for invalid event")
+
+        class _Event:
+            def __init__(self, x, y):
+                self.x = x
+                self.y = y
+
+        scatter = _ExplodingScatter()
+        self.assertIsNone(tooltip.point_under_mouse(None, scatter, None))
+        self.assertIsNone(tooltip.point_under_mouse(None, scatter, _Event(None, 10)))
+        self.assertIsNone(tooltip.point_under_mouse(None, scatter, _Event(10, None)))
+
     def test_box_stays_inside_the_figure(self):
         run = subprocess.run(
             [sys.executable, os.path.abspath(__file__), "check"],

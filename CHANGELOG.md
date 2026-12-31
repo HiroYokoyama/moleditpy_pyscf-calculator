@@ -8,6 +8,29 @@ Bugs that produced wrong results without any visible error are marked
 of them looked plausible on screen, so files and figures made with an affected
 version are worth checking.
 
+## 5.1.8 — 2026-12-31
+
+From a multi-agent deep-debug audit of the entire plugin (#38).
+
+### Wrong results
+
+- **Wrong results, up to 5.1.7: after a geometry optimization or relaxed scan step that rotated the molecule during alignment, the final SCF was seeded with the unrotated AO density matrix and did not check `mf.converged`.** Non-trivial Kabsch rotations no longer feed a misaligned density matrix, `_run_final_scf` / `_relaxed_point_scf` require SCF convergence before accepting or reverting, and `_run_frequency` now checks the gradient whenever the final SCF failed to converge or landed on another electronic state.
+- **Wrong results, up to 5.1.7: broken-symmetry initial guesses drained beta density only on atom 1,** which failed whenever atom 1 sat on a symmetry element (such as central O in O₃ or symmetric stretches) and destabilized SCF when atom 1 was heavy. Both runtime and generated `pyscf_input.py` now use atom-order-independent HOMO–LUMO orbital mixing (with a non-center fallback).
+- **Wrong results, up to 5.1.7: relaxed scans crossing the Coulson–Fischer point relaxed the transition geometry on the restricted surface yet marked the broken-symmetry energy as converged,** and `_scan_point_scf` could discard a converged broken-symmetry solution for an unconverged symmetric one. Relaxed scans now re-optimize on the lower broken-symmetry surface and mark persistent mismatches unconverged; scan SCF keeps a converged broken-symmetry solution over an unconverged symmetric one.
+- **Wrong results, up to 5.1.7: `PropertyWorker.orbital_index` mapped `"SOMO-n"` to core MO `#n`** (matching `"MO"` inside `"SOMO"`), ROHF/ROKS `"HOMO"` resolved to the SOMO instead of the highest doubly occupied orbital, non-Aufbau holes were mislabeled as `"HOMO"`, and fractional occupations were rounded in `_spin_density_matrices`. All four are fixed.
+- **Wrong results, up to 5.1.7: Auto Detect ignored MoleditPy's recorded charge/multiplicity (`get_charge_and_multiplicity()`), `_xyz_charge`, and RDKit radical electrons** (setting triplet O₂ / carbenes to Singlet), and closing the dialog left stale `"charge"`/`"spin"` in settings when those keys were already stored.
+- **Wrong results, up to 5.1.7: loading an XYZ structure inherited the formal charge of any unrelated editor molecule with the same atom count** (for example turning neutral N₂ into `[N+][N+]` when O₂²⁺ was open), and checkpoint loads did not forward `mol.charge`. Element composition is now verified and checkpoint charges are forwarded; isotope labels are also preserved across connectivity-changing optimizations.
+- **Wrong results, up to 5.1.7: Run did not pause an active scan animation before reading coordinates,** manual loads of non-optimization folders bypassed the `job_status.json` problem check and logged `"Optimized geometry loaded automatically."`, and cube geometry-mismatch checks ignored atomic numbers (and did not verify ESP/density pairs matched each other).
+- **Wrong display, up to 5.1.7:** negative TDDFT excitation energies reported negative oscillator strengths instead of `"n/a"`, `TddftTable` defaulted missing keys to `0.0000`, thermochemistry rows for `S_tot`/`Cv_tot` without an explicit unit defaulted to `"Eh"` instead of `"Eh/K"`, `EnergyDiagramDialog` hover vs click disagreed on overlapping levels, and custom MO / numbered ESP pair disabling disagreed with `PropertyWorker`.
+
+### Fixed
+
+- **Crash:** complex oscillator strengths from unstable TDDFT/TDHF ground states no longer crash `_save_tddft` with `TypeError` (nor 0-D complex scalars for `nstates=1`).
+- **Crash:** PyVista `remove_actor(..., render=False)` is now used in cleanup paths across `vis.py`, `vis_tab.py`, and `freq_vis.py` so VTK does not render during dialog teardown.
+- **Crash:** `CaptureStdOut` no longer fails with `EBADF` under `pythonw.exe`; `EnergyDiagramDialog` clamps drag-zoom and guards non-finite energies; `FreqVisualizer.save_as_gif` converts RGB screenshots to RGBA and keeps `_gif_stopped` across modal dialogs; `ScanResultDialog.on_unit_changed` handles empty results; `VisTab.on_load_finished` guards `None` Mulliken charges/dipole; cube parsing and scan I/O use UTF-8 explicitly.
+- **Lifecycle & concurrency:** fixed queued-signal Stop/`closeEvent` races, 100 ms `closeEvent` log spam, concurrent `LoadWorker`/`_auto_load` vs running `PySCFWorker`, `ScanDialog` measurement-mode restore/highlight/timer leaks, `register_window("settings", ...)` reload handling, Cancel/Save-As cancel on unsaved projects, unified `freq_vis`/`freq_dock` teardown with `restore_view()`, and `ScanResultDialog.save_gif` detached timer restart.
+- **Script parity & edge cases:** fixed `pyscf_input.py` missing `solvent` import, rigid-scan `start_positions` reset, relaxed-scan unconverged seeding / `g_scanner` guard / `actual_val`, `job_status.json` `scf_converged`/`all_converged` metadata, `run_relaxed_scan` `last_good_chk` seeding, `_read_structure` PDB detection (`"ATOM  "`/`"HETATM"`), `mol.atom_pure_symbol(i)`, `count_proper_rotations` antipodal guard, checkpoint-less auxiliary folder loading, `FreqVisualizer` `Freq Scale` outside animation controls, CODATA 2018 scan constants, and `graph_tooltip` `None` coordinate guard.
+
 ## 5.1.7 — 2026-12-29
 
 ### Fixed

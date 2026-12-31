@@ -79,6 +79,9 @@ class _QWidget:
     def height(self):
         return getattr(self, "_h", 300)
 
+    def isVisible(self):
+        return getattr(self, "_visible", True)
+
 
 class _QDialog:
     class DialogCode:
@@ -231,6 +234,15 @@ def _install_stubs():
     class _FakeQColor:
         def __init__(self, *a, **k):
             pass
+
+        def redF(self):
+            return 0.0
+
+        def greenF(self):
+            return 0.0
+
+        def blueF(self):
+            return 0.0
 
     class _FakeQPen:
         def __init__(self, *a, **k):
@@ -512,7 +524,8 @@ class TestOnFreqSelected(unittest.TestCase):
             fv.on_freq_selected(current, None)
             self.assertEqual(fv._cached_anim_idx, 1)
             reset_m.assert_called_once()
-            upd_m.assert_called_once()
+            # reset_geometry() itself calls update_vectors(); no duplicate call
+            upd_m.assert_not_called()
 
     def test_selection_while_playing_skips_reset(self):
         fv = _make_fv()
@@ -1002,8 +1015,8 @@ class TestSaveAsGifFullPath(unittest.TestCase):
                 patch.object(_mod, "Image", image, create=True),
             ):
                 self._export(fv, None)
-            frame = image.fromarray.return_value.convert.return_value
-            if not frame.save.called:  # transparent frames are converted twice
+            frame = image.fromarray.return_value
+            while not frame.save.called and frame.convert.called:
                 frame = frame.convert.return_value
             self.assertEqual(frame.save.call_args.kwargs["duration"], delay)
 
@@ -1030,7 +1043,7 @@ class TestCleanup(unittest.TestCase):
         fv.cleanup()
         fv.timer.stop.assert_called_once()
         self.assertFalse(fv.is_playing)
-        plotter.remove_actor.assert_called_once_with("actor_x")
+        plotter.remove_actor.assert_called_once_with("actor_x", render=False)
         self.assertIsNone(fv.vector_actor)
 
     def test_no_timer_or_actor_is_noop(self):
@@ -1104,6 +1117,57 @@ class TestSpectrumWidgetPaintEvent(unittest.TestCase):
     def test_paint_event_all_zero_intensity(self):
         w = SpectrumWidget([1000.0], [0.0])
         w.paintEvent(MagicMock())  # max_y == 0 -> falls back to 1.0
+
+
+class TestFreqVisHardening(unittest.TestCase):
+    def test_freq_scale_enabled_even_when_cannot_animate(self):
+        mol = _make_mol(n_atoms=2)
+        fv = FreqVisualizer(
+            MagicMock(),
+            mol,
+            [500.0],
+            np.zeros((1, 3, 3)),  # 3 atoms vs 2 -> mismatch
+            intensities=[10.0],
+        )
+        self.assertFalse(fv.can_animate)
+        fv.ctrl_group.setEnabled.assert_called_with(False)
+        self.assertIsNotNone(fv.spin_freq_scale)
+
+    def test_atoms_moved_handles_shape_mismatch_and_missing_conformer(self):
+        fv = _make_fv()
+        fv._editor_coords = np.zeros((3, 3))
+        fv.mol.GetConformer.return_value.GetPositions.return_value = np.zeros((2, 3))
+        self.assertTrue(fv._atoms_moved())
+        fv.mol.GetConformer.side_effect = RuntimeError("no conformer")
+        self.assertTrue(fv._atoms_moved())
+
+    def test_save_as_gif_aborts_if_hidden_during_settings_dialog(self):
+        fv = _make_fv([500.0], np.ones((1, 2, 3)))
+        fv._visible = True
+        fv.list_freq.currentItem.return_value = MagicMock()
+        fv.list_freq.indexOfTopLevelItem.return_value = 0
+
+        class _HidingDialog(_QDialog):
+            def exec(self_d):
+                self.assertTrue(fv._gif_saving)
+                fv._visible = False
+                return _QDialog.DialogCode.Accepted
+
+        with (
+            patch.object(_mod, "QDialog", _HidingDialog),
+            patch.object(_mod.QFileDialog, "getSaveFileName") as save_dlg,
+        ):
+            fv.save_as_gif()
+        save_dlg.assert_not_called()
+        self.assertFalse(fv._gif_saving)
+
+    def test_spectrum_skips_zero_negative_and_nonfinite_frequencies(self):
+        sw = SpectrumWidget(
+            np.array([0.0, -50.0, float("nan"), 1000.0]),
+            np.array([999.0, 888.0, 777.0, 10.0]),
+        )
+        self.assertAlmostEqual(sw.y_scale(), 10.0, places=4)
+        sw.paintEvent(MagicMock())
 
 
 if __name__ == "__main__":

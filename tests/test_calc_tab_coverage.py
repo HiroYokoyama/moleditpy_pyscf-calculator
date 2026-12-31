@@ -160,6 +160,7 @@ def _mock_message_box():
     mb = MagicMock()
     mb.StandardButton.Yes = 1
     mb.StandardButton.No = 2
+    mb.StandardButton.Cancel = 4
     return mb
 
 
@@ -410,6 +411,96 @@ class TestAutoDetectChargeSpin(_BaseTabTest):
         self.tab.auto_detect_charge_spin()
         self._mb.warning.assert_called_once()
 
+    def test_uses_context_charge_and_multiplicity_and_records_auto_method(self):
+        mol = MagicMock()
+        mol.GetAtoms.return_value = [self._make_atom(8), self._make_atom(8)]
+        self.tab.context.current_molecule = mol
+        self.tab.context.get_charge_and_multiplicity.return_value = (0, 3)
+        self.tab.charge_input.findText.return_value = 5
+        self.tab.spin_input.count.return_value = 6
+        self.tab.spin_input.itemText.side_effect = [
+            "1 (Singlet)",
+            "2 (Doublet)",
+            "3 (Triplet)",
+            "4 (Quartet)",
+            "5 (Quintet)",
+            "6 (Sextet)",
+        ]
+        self.tab.method_combo.currentText.return_value = "RKS"
+        self.tab.auto_method_from = None
+
+        self.tab.auto_detect_charge_spin()
+
+        self.tab.spin_input.setCurrentIndex.assert_called_with(2)
+        self.tab.method_combo.setCurrentText.assert_called_with("UKS")
+        self.assertEqual(self.tab.auto_method_from, "RKS")
+
+    def test_radical_electrons_suggest_triplet_and_high_spin_added(self):
+        a1 = self._make_atom(8)
+        a1.GetNumRadicalElectrons.return_value = 1
+        a2 = self._make_atom(8)
+        a2.GetNumRadicalElectrons.return_value = 1
+        mol = MagicMock()
+        mol.GetAtoms.return_value = [a1, a2]
+        mol.HasProp.return_value = False
+        self.tab.context.current_molecule = mol
+        self.tab.context.get_charge_and_multiplicity.return_value = None
+        _calc_tab_mod.Chem.GetFormalCharge = MagicMock(return_value=0)
+        self.tab.charge_input.findText.return_value = 5
+        self.tab.spin_input.count.return_value = 6
+        self.tab.spin_input.itemText.side_effect = [
+            "1 (Singlet)",
+            "2 (Doublet)",
+            "3 (Triplet)",
+            "4 (Quartet)",
+            "5 (Quintet)",
+            "6 (Sextet)",
+        ]
+        self.tab.method_combo.currentText.return_value = "RKS"
+
+        self.tab.auto_detect_charge_spin()
+
+        self.tab.spin_input.setCurrentIndex.assert_called_with(2)
+        self.assertEqual(self.tab.auto_method_from, "RKS")
+
+        # Multiplicity outside preset list (7) is added dynamically
+        self.tab.context.get_charge_and_multiplicity.return_value = (0, 7)
+        self.tab.spin_input.itemText.side_effect = [
+            "1 (Singlet)",
+            "2 (Doublet)",
+            "3 (Triplet)",
+            "4 (Quartet)",
+            "5 (Quintet)",
+            "6 (Sextet)",
+        ]
+        self.tab.auto_detect_charge_spin()
+        self.tab.spin_input.addItem.assert_called_with("7")
+        self.tab.spin_input.setCurrentText.assert_called_with("7")
+
+    def test_xyz_charge_prop_used_when_formal_charge_zero(self):
+        mol = MagicMock()
+        mol.GetAtoms.return_value = [self._make_atom(8), self._make_atom(1)]
+        mol.HasProp.side_effect = lambda name: name == "_xyz_charge"
+        mol.GetIntProp.return_value = -1
+        self.tab.context.current_molecule = mol
+        self.tab.context.get_charge_and_multiplicity.return_value = None
+        _calc_tab_mod.Chem.GetFormalCharge = MagicMock(return_value=0)
+        self.tab.charge_input.findText.return_value = 4
+        self.tab.spin_input.count.return_value = 2
+        self.tab.spin_input.itemText.side_effect = ["1 (Singlet)", "2 (Doublet)"]
+        self.tab.method_combo.currentText.return_value = "RKS"
+
+        self.tab.auto_detect_charge_spin()
+
+        self.tab.charge_input.findText.assert_called_with("-1")
+        self.tab.spin_input.setCurrentIndex.assert_called_with(0)
+
+    def test_auto_detect_on_open_skips_when_closing(self):
+        self.tab.parent_dialog.closing = True
+        self.tab.auto_detect_charge_spin = MagicMock()
+        self.tab._auto_detect_on_open()
+        self.tab.auto_detect_charge_spin.assert_not_called()
+
 
 class TestValidateSpinSettings(_BaseTabTest):
     def _make_mol(self, n_atoms_protons=2):
@@ -429,6 +520,10 @@ class TestValidateSpinSettings(_BaseTabTest):
     def test_no_molecule_returns_immediately(self):
         self.tab.context.current_molecule = None
         self.tab.validate_spin_settings()
+        self.tab.spin_input.setStyleSheet.assert_called_with("")
+        self.tab.spin_input.setToolTip.assert_called_with("")
+        self.tab.charge_input.setStyleSheet.assert_called_with("")
+        self.tab.charge_input.setToolTip.assert_called_with("")
 
     def test_valid_settings_clear_styles(self):
         self.tab.context.current_molecule = self._make_mol(2)
@@ -767,6 +862,141 @@ class TestRunCalculationEdgeCases(_BaseTabTest):
 
         vis.close_freq_window.assert_not_called()
 
+    def test_unsaved_project_reply_cancel_aborts(self):
+        self._wire_common(out_dir="results")
+        self._mb.question.return_value = self._mb.StandardButton.Cancel
+        mw = MagicMock()
+        mw.init_manager.current_file_path = None
+        self.tab.context.get_main_window.return_value = mw
+        worker_cls = _calc_tab_mod.PySCFWorker = MagicMock()
+
+        with patch.object(_calc_tab_mod.os, "makedirs") as makedirs:
+            self.tab.run_calculation()
+
+        makedirs.assert_not_called()
+        worker_cls.assert_not_called()
+        mw.io_manager.save_project.assert_not_called()
+
+    def test_unsaved_project_reply_yes_but_save_cancelled_aborts(self):
+        self._wire_common(out_dir="results")
+        self._mb.question.return_value = self._mb.StandardButton.Yes
+        mw = MagicMock()
+        mw.init_manager.current_file_path = None
+        mw.io_manager.save_project = MagicMock()  # leaves current_file_path None
+        self.tab.context.get_main_window.return_value = mw
+        worker_cls = _calc_tab_mod.PySCFWorker = MagicMock()
+
+        with patch.object(_calc_tab_mod.os, "makedirs") as makedirs:
+            self.tab.run_calculation()
+
+        mw.io_manager.save_project.assert_called_once()
+        makedirs.assert_not_called()
+        worker_cls.assert_not_called()
+
+    def test_bare_relative_project_path_uses_abspath_parent(self):
+        self._wire_common(out_dir="results")
+        mw = MagicMock()
+        mw.init_manager.current_file_path = "mol.pmeprj"
+        self.tab.context.get_main_window.return_value = mw
+        _calc_tab_mod.PySCFWorker = None
+
+        with patch.object(_calc_tab_mod.os, "makedirs") as makedirs:
+            self.tab.run_calculation()
+
+        expected = os.path.join(
+            os.path.dirname(os.path.abspath("mol.pmeprj")), "results"
+        )
+        makedirs.assert_called_once_with(expected, exist_ok=True)
+
+    def test_pauses_playing_scan_dialog_before_prompts_and_geometry_read(self):
+        self._wire_common(out_dir=os.path.abspath("out"))
+        vis = MagicMock()
+        vis.load_worker = None
+        vis.prop_worker = None
+        vis.freq_vis = None
+        scan_dlg = MagicMock()
+        scan_dlg.is_playing = True
+        scan_dlg.toggle_play.side_effect = lambda: setattr(scan_dlg, "is_playing", False)
+        vis.scan_dlg = scan_dlg
+        self.tab.parent_dialog.vis_tab = vis
+        _calc_tab_mod.PySCFWorker = MagicMock()
+        _calc_tab_mod.rdkit_to_xyz = lambda m: "H 0 0 0"
+
+        with patch.object(_calc_tab_mod.os, "makedirs"):
+            self.tab.run_calculation()
+
+        scan_dlg.toggle_play.assert_called_once()
+
+    def test_molecule_cleared_during_prompt_aborts_before_rdkit_to_xyz(self):
+        self._wire_common(out_dir=os.path.abspath("out"))
+        self.tab._confirm_charge = MagicMock(
+            side_effect=lambda _m: (
+                setattr(self.tab.context, "current_molecule", None) or True
+            )
+        )
+        worker_cls = _calc_tab_mod.PySCFWorker = MagicMock()
+        to_xyz = MagicMock(return_value="H 0 0 0")
+        _calc_tab_mod.rdkit_to_xyz = to_xyz
+
+        with patch.object(_calc_tab_mod.os, "makedirs"):
+            self.tab.run_calculation()
+
+        to_xyz.assert_not_called()
+        worker_cls.assert_not_called()
+        self._mb.warning.assert_called_once()
+
+    def test_isotope_masses_logged_after_log_clear(self):
+        self._wire_common(out_dir=os.path.abspath("out"))
+        events = []
+        self.tab.log_text.clear.side_effect = lambda: events.append("clear")
+        self.tab.log = MagicMock(side_effect=lambda msg: events.append(msg))
+        self.tab._isotope_masses = MagicMock(return_value={"0": 2.0141})
+        _calc_tab_mod.PySCFWorker = MagicMock()
+        _calc_tab_mod.rdkit_to_xyz = lambda m: "H 0 0 0"
+
+        with patch.object(_calc_tab_mod.os, "makedirs"):
+            self.tab.run_calculation()
+
+        clear_idx = events.index("clear")
+        iso_indices = [
+            i for i, e in enumerate(events) if isinstance(e, str) and "Isotope masses:" in e
+        ]
+        self.assertEqual(len(iso_indices), 1)
+        self.assertGreater(iso_indices[0], clear_idx)
+
+    def test_confirm_charge_respects_xyz_flags_and_recorded_charge(self):
+        mol = MagicMock()
+        mol.HasProp.return_value = False
+        self.tab.charge_input.currentText.return_value = "-1"
+        self.tab.context.get_charge_and_multiplicity.return_value = None
+        _calc_tab_mod.Chem.GetFormalCharge = MagicMock(return_value=0)
+
+        # is_xyz_derived skips misleading formal-charge warning
+        self.tab.context.is_xyz_derived = True
+        self.assertTrue(self.tab._confirm_charge(mol))
+        self._mb.question.assert_not_called()
+
+        # _xyz_skip_checks prop skips warning too
+        self.tab.context.is_xyz_derived = False
+        mol.HasProp.side_effect = lambda name: name == "_xyz_skip_checks"
+        self.assertTrue(self.tab._confirm_charge(mol))
+        self._mb.question.assert_not_called()
+
+        # context.get_charge_and_multiplicity takes precedence and warns on mismatch
+        self.tab.context.get_charge_and_multiplicity.return_value = (1, 1)
+        self._mb.question.return_value = self._mb.StandardButton.No
+        self.assertFalse(self.tab._confirm_charge(mol))
+        self._mb.question.assert_called_once()
+
+    def test_drop_stale_scan_rejects_negative_and_non_int_indices(self):
+        mol = MagicMock()
+        mol.GetNumAtoms.return_value = 5
+        for bad_atoms in ([-1, 0], [True, 1], ["0", 1]):
+            with self.subTest(bad_atoms=bad_atoms):
+                self.tab.scan_params = {"atoms": bad_atoms}
+                self.tab._drop_stale_scan(mol)
+                self.assertIsNone(self.tab.scan_params)
+
 
 class TestStopCalculation(_BaseTabTest):
     def test_no_worker_returns_immediately(self):
@@ -920,6 +1150,18 @@ class TestLogging(_BaseTabTest):
         cursor.insertText.assert_called_with("chunk")
         self.tab.log_text.setTextCursor.assert_called_with(cursor)
 
+    def test_log_append_ignored_when_stopped_or_closing(self):
+        cursor = MagicMock()
+        self.tab.log_text.textCursor.return_value = cursor
+        self.tab.worker = MagicMock(_stop_requested=True)
+        self.tab.log_append("late")
+        cursor.insertText.assert_not_called()
+
+        self.tab.worker = None
+        self.tab.parent_dialog.closing = True
+        self.tab.log_append("closing")
+        cursor.insertText.assert_not_called()
+
 
 class TestOnFinishedAndOnError(_BaseTabTest):
     def test_on_finished_no_context(self):
@@ -953,6 +1195,19 @@ class TestOnFinishedAndOnError(_BaseTabTest):
         self._mb.critical.assert_called_once()
         self.tab.cleanup_ui_state.assert_called_once()
 
+    def test_on_finished_and_on_error_ignored_when_closing_or_pending(self):
+        self.tab.log = MagicMock()
+        self.tab.parent_dialog.closing = True
+        self.tab.on_finished()
+        self.tab.on_error("late")
+        self.tab.parent_dialog.update_internal_state.assert_not_called()
+        self._mb.critical.assert_not_called()
+
+        self.tab.parent_dialog.closing = False
+        self.tab.parent_dialog.settings_pending = True
+        self.tab.on_finished()
+        self.tab.parent_dialog.update_internal_state.assert_not_called()
+
 
 class TestCleanupUiState(_BaseTabTest):
     def test_resets_ui_flags(self):
@@ -962,6 +1217,15 @@ class TestCleanupUiState(_BaseTabTest):
         self.tab.stop_btn.setEnabled.assert_called_with(False)
         self.tab.progress_bar.hide.assert_called_once()
         self.assertIsNone(self.tab.worker)
+
+    def test_keeps_progress_bar_visible_while_vis_worker_active(self):
+        self.tab.worker = None
+        vis = MagicMock()
+        vis.load_worker = MagicMock()
+        vis.prop_worker = None
+        self.tab.parent_dialog.vis_tab = vis
+        self.tab.cleanup_ui_state()
+        self.tab.progress_bar.hide.assert_not_called()
 
 
 if __name__ == "__main__":

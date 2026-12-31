@@ -218,6 +218,14 @@ def _json_safe(obj):
         return {k: _json_safe(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
         return [_json_safe(v) for v in obj]
+    if isinstance(obj, complex):
+        if (
+            abs(obj.imag) > 1e-12
+            or not math.isfinite(obj.real)
+            or not math.isfinite(obj.imag)
+        ):
+            return None
+        return float(obj.real)
     if isinstance(obj, float) and (math.isnan(obj) or math.isinf(obj)):
         return None
     if obj is None or isinstance(obj, (bool, int, float, str)):
@@ -293,14 +301,23 @@ def count_proper_rotations(labels, coords, tol):
     def frame(i, j):
         e1 = x[i] / r[i]
         e2 = x[j] - (x[j] @ e1) * e1
-        e2 /= np.linalg.norm(e2)
+        norm2 = np.linalg.norm(e2)
+        if norm2 < 1e-9:
+            return None
+        e2 = e2 / norm2
         return np.array([e1, e2, np.cross(e1, e2)])
 
-    start = frame(a, b).T
+    start = frame(a, b)
+    if start is None:
+        return 1
+    start = start.T
     errors = {}  # permutation of the atoms -> largest mismatch
     for i in np.flatnonzero(shell[a]):
         for j in np.flatnonzero(shell[b] & (abs(gap[i] - gap[a, b]) < 2 * tol)):
-            moved = x @ start @ frame(i, j)
+            target_frame = frame(i, j)
+            if target_frame is None:
+                continue
+            moved = x @ start @ target_frame
             dist = np.linalg.norm(moved[:, None] - x[None], axis=2)
             perm = np.where(alike, dist, np.inf).argmin(axis=1)
             if len(set(perm.tolist())) < n:
@@ -374,10 +391,9 @@ def linear_rotor(mol, tol=_LINEAR_TOL):
 _IR_AU_TO_KM_MOL = 974.8801
 
 
-def kabsch_align(coords, ref):
-    """coords moved rigidly (rotation + translation) onto ref, minimising
-    the RMSD. Both are (N, 3); energies and all internal coordinates are
-    unchanged."""
+def _kabsch_transform(coords, ref):
+    """(aligned_coords, rot) rigidly moving coords onto ref via
+    (coords - c0) @ rot + r0."""
     coords = np.asarray(coords, dtype=float)
     ref = np.asarray(ref, dtype=float)
     c0, r0 = coords.mean(axis=0), ref.mean(axis=0)
@@ -385,7 +401,14 @@ def kabsch_align(coords, ref):
     u, _, vt = np.linalg.svd(h)
     d = np.sign(np.linalg.det(vt.T @ u.T)) or 1.0
     rot = u @ np.diag([1.0, 1.0, d]) @ vt
-    return (coords - c0) @ rot + r0
+    return (coords - c0) @ rot + r0, rot
+
+
+def kabsch_align(coords, ref):
+    """coords moved rigidly (rotation + translation) onto ref, minimising
+    the RMSD. Both are (N, 3); energies and all internal coordinates are
+    unchanged."""
+    return _kabsch_transform(coords, ref)[0]
 
 
 # A cube and the editor show the same geometry when no atom is further off
@@ -393,7 +416,7 @@ def kabsch_align(coords, ref):
 _SAME_GEOMETRY = 0.05
 
 
-def cube_geometry_note(cube_coords, mol):
+def cube_geometry_note(cube_coords, mol, tol=_SAME_GEOMETRY, atomic_nums=None):
     """Why a surface does not lie on mol, or None when it does. cube_coords:
     the atom positions in the cube file (Angstrom)."""
     if cube_coords is None or not len(cube_coords) or mol is None:
@@ -409,14 +432,26 @@ def cube_geometry_note(cube_coords, mol):
             "this surface belongs to another molecule than the one in the "
             f"editor ({len(atoms)} atoms, not {len(shown)})."
         )
+    if atomic_nums is not None:
+        try:
+            shown_z = [int(a.GetAtomicNum()) for a in mol.GetAtoms()]
+            cube_z = [int(z) for z in atomic_nums]
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            logger.warning("cube elements not compared: %s", exc)
+        else:
+            if shown_z != cube_z:
+                return (
+                    "this surface belongs to another molecule than the one in "
+                    "the editor (elements or atom order differ)."
+                )
 
     def largest_move(coords):
         return float(np.linalg.norm(coords - shown, axis=1).max())
 
     moved = largest_move(atoms)
-    if moved <= _SAME_GEOMETRY:
+    if moved <= tol:
         return None
-    if largest_move(kabsch_align(atoms, shown)) <= _SAME_GEOMETRY:
+    if largest_move(kabsch_align(atoms, shown)) <= tol:
         return (
             "this surface is out of place: the molecule in the editor was moved "
             "or turned as a whole since the calculation."
@@ -511,13 +546,17 @@ def _flush_c_stdio():
     """fflush(NULL): C libraries buffer stdout when it is a file. Without
     this, output still in those buffers when the descriptors are swapped
     back reaches the terminal instead of pyscf.out."""
-    try:
-        if sys.platform == "win32":
-            ctypes.cdll.msvcrt.fflush(None)
-        else:
+    if sys.platform == "win32":
+        for crt_name in ("ucrtbase", "msvcrt"):
+            try:
+                getattr(ctypes.cdll, crt_name).fflush(None)
+            except (OSError, AttributeError) as exc:
+                logger.debug("fflush (%s) unavailable: %s", crt_name, exc)
+    else:
+        try:
             ctypes.CDLL(None).fflush(None)
-    except (OSError, AttributeError) as exc:
-        logger.debug("fflush unavailable: %s", exc)
+        except (OSError, AttributeError) as exc:
+            logger.debug("fflush unavailable: %s", exc)
 
 
 class CaptureStdOut:
@@ -532,7 +571,8 @@ class CaptureStdOut:
     def __enter__(self):
         for stream in (sys.stdout, sys.stderr):
             if stream is not None:  # e.g. pythonw
-                stream.flush()
+                with contextlib.suppress(OSError, ValueError):
+                    stream.flush()
         _flush_c_stdio()  # earlier C output belongs to the old target
         # Open log file
         self.log_file = open(self.filename, "a", buffering=1, encoding="utf-8")
@@ -549,11 +589,30 @@ class CaptureStdOut:
         except (AttributeError, OSError, ValueError):
             self.original_stderr_fd = 2
 
+        log_fd = self.log_file.fileno()
         try:
-            self.saved_stdout_fd = os.dup(self.original_stdout_fd)
-            self.saved_stderr_fd = os.dup(self.original_stderr_fd)
-            os.dup2(self.log_file.fileno(), self.original_stdout_fd)
-            os.dup2(self.log_file.fileno(), self.original_stderr_fd)
+            # Guard each FD independently so headless GUI launchers such as
+            # pythonw.exe (where FD 1 / 2 are closed and raise EBADF) do not
+            # abort calculation startup.
+            for label, orig_fd, attr in (
+                ("stdout", self.original_stdout_fd, "saved_stdout_fd"),
+                ("stderr", self.original_stderr_fd, "saved_stderr_fd"),
+            ):
+                try:
+                    saved = os.dup(orig_fd)
+                except OSError as exc:
+                    logger.debug(
+                        "CaptureStdOut: %s FD %s unavailable: %s", label, orig_fd, exc
+                    )
+                    continue
+                try:
+                    os.dup2(log_fd, orig_fd)
+                except OSError as exc:
+                    logger.debug("CaptureStdOut: %s redirect skipped: %s", label, exc)
+                    with contextlib.suppress(OSError):
+                        os.close(saved)
+                else:
+                    setattr(self, attr, saved)
         except BaseException:
             self.__exit__(*sys.exc_info())
             raise
@@ -744,6 +803,26 @@ class _FrequencySkipped(Exception):
     """Frequency analysis deliberately not run (reported, not an error)."""
 
 
+def _atom_symbol(mol, idx):
+    """Pure element symbol (e.g. 'Fe' rather than 'Fe1'), falling back to
+    atom_symbol() for test doubles that do not define atom_pure_symbol."""
+    pure = getattr(mol, "atom_pure_symbol", None)
+    if callable(pure):
+        val = pure(idx)
+        if isinstance(val, str):
+            return val
+    return mol.atom_symbol(idx)
+
+
+def _closer_energy(e_cand, e_cur, e_ref):
+    """True when e_cand is finite and closer to e_ref than e_cur."""
+    if not math.isfinite(e_cand):
+        return False
+    if not math.isfinite(e_cur):
+        return True
+    return abs(e_cand - e_ref) < abs(e_cur - e_ref)
+
+
 class PySCFWorker(QThread):
     log_signal = Signal(str)
     finished_signal = Signal()
@@ -765,10 +844,8 @@ class PySCFWorker(QThread):
     def _parse_spin_2s(self) -> int:
         """Return 2S from the spin multiplicity stored in config."""
         try:
-            spin_str = str(self.config.get("spin", "1"))
-            spin_mult = (
-                int(spin_str.split(" ")[0]) if " " in spin_str else int(spin_str)
-            )
+            spin_str = str(self.config.get("spin", "1")).strip()
+            spin_mult = int(spin_str.split()[0]) if spin_str else 1
             return max(0, spin_mult - 1)
         except (TypeError, ValueError):
             return 0
@@ -906,6 +983,12 @@ class PySCFWorker(QThread):
         scan = mf.nuc_grad_method().as_scanner()
         base = getattr(scan, "base", None)
         if base is not None:
+            # Never overwrite pyscf.chk with a displaced finite-difference
+            # geometry if the calculation is stopped mid-Hessian.
+            try:
+                base.chkfile = None
+            except AttributeError:
+                pass
             # Differences of gradients over 1e-3 Bohr amplify SCF noise.
             try:
                 if float(getattr(base, "conv_tol", 1e-9)) > 1e-10:
@@ -1123,20 +1206,127 @@ class PySCFWorker(QThread):
             for cls in type(h_obj).__mro__
         )
 
+    @staticmethod
+    def _homo_lumo_broken_symmetry_dm(mf, dm):
+        """45-degree HOMO-LUMO mixing for alpha (+) and beta (-), or None
+        when mf does not expose numeric AO/MO matrices or has no virtuals."""
+        try:
+            get_ovlp = getattr(mf, "get_ovlp", None)
+            get_fock = getattr(mf, "get_fock", None)
+            eig = getattr(mf, "eig", None)
+            make_rdm1 = getattr(mf, "make_rdm1", None)
+            if not all(callable(fn) for fn in (get_ovlp, get_fock, eig, make_rdm1)):
+                return None
+            s1e = get_ovlp()
+            if not (
+                isinstance(s1e, np.ndarray)
+                and s1e.ndim == 2
+                and s1e.shape == dm.shape[1:]
+                and np.issubdtype(s1e.dtype, np.number)
+            ):
+                return None
+            fock = get_fock(dm=dm)
+            fock_arr = np.asarray(fock)
+            if (
+                fock_arr.ndim != 3
+                or fock_arr.shape != dm.shape
+                or not np.issubdtype(fock_arr.dtype, np.number)
+            ):
+                return None
+            mo_energy, mo_coeff = eig(fock, s1e)
+            c_a = np.asarray(mo_coeff[0], dtype=float)
+            c_b = np.asarray(mo_coeff[1], dtype=float)
+            if c_a.ndim != 2 or c_b.ndim != 2 or c_a.shape != c_b.shape:
+                return None
+            nao, nmo = c_a.shape
+            if nao != dm.shape[1]:
+                return None
+
+            get_occ = getattr(mf, "get_occ", None)
+            mo_occ = get_occ(mo_energy, mo_coeff) if callable(get_occ) else None
+            occ_a = occ_b = None
+            n_occ = 0
+            if isinstance(mo_occ, (tuple, list, np.ndarray)):
+                occ_arr = np.asarray(mo_occ)
+                if (
+                    occ_arr.ndim == 2
+                    and occ_arr.shape == (2, nmo)
+                    and np.issubdtype(occ_arr.dtype, np.number)
+                ):
+                    occ_a = np.asarray(occ_arr[0], dtype=float)
+                    occ_b = np.asarray(occ_arr[1], dtype=float)
+                    n_occ = int(np.count_nonzero(occ_a > 0.5))
+            if occ_a is None:
+                nelec = getattr(getattr(mf, "mol", None), "nelec", None)
+                if not (isinstance(nelec, (tuple, list)) and len(nelec) == 2):
+                    return None
+                n_occ = int(nelec[0])
+                occ_a = np.zeros(nmo, dtype=float)
+                occ_b = np.zeros(nmo, dtype=float)
+                occ_a[:n_occ] = 1.0
+                occ_b[: int(nelec[1])] = 1.0
+
+            if not (0 < n_occ < nmo):
+                return None
+
+            homo, lumo = n_occ - 1, n_occ
+            c_a = c_a.copy()
+            c_b = c_b.copy()
+            h_a, l_a = c_a[:, homo].copy(), c_a[:, lumo].copy()
+            h_b, l_b = c_b[:, homo].copy(), c_b[:, lumo].copy()
+            if float(h_a @ s1e @ h_b) < 0.0:
+                h_b = -h_b
+            if float(l_a @ s1e @ l_b) < 0.0:
+                l_b = -l_b
+            inv_sqrt2 = 1.0 / math.sqrt(2.0)
+            c_a[:, homo] = (h_a + l_a) * inv_sqrt2
+            c_a[:, lumo] = (h_a - l_a) * inv_sqrt2
+            c_b[:, homo] = (h_b - l_b) * inv_sqrt2
+            c_b[:, lumo] = (h_b + l_b) * inv_sqrt2
+
+            dm_mix = np.asarray(make_rdm1((c_a, c_b), (occ_a, occ_b)), dtype=float)
+            if dm_mix.shape != dm.shape or not np.all(np.isfinite(dm_mix)):
+                return None
+            if np.abs(dm_mix[0] - dm_mix[1]).max() <= 1e-8:
+                return None
+            return dm_mix
+        except Exception as exc:  # noqa: BLE001 -- fall back to atom-block drain
+            logger.debug("HOMO-LUMO broken-symmetry guess unavailable: %s", exc)
+            return None
+
     def _broken_symmetry_guess(self, mf, mol):
         """A spin-asymmetric initial density matrix for unrestricted SCF.
 
         A spin-restricted guess makes UHF/UKS relax straight back onto the
         RHF/RKS solution, which is the wrong answer for a singlet diradical or
-        an antiferromagnetically coupled pair. Draining the beta density from
-        the first atom's basis functions is PySCF's standard recipe; the SCF
-        then relaxes into the broken-symmetry state.
+        an antiferromagnetically coupled pair. Prefer 45-degree HOMO-LUMO
+        orbital mixing (works even when atom 0 sits on a symmetry plane, e.g.
+        O3, and preserves Sz = 0); fall back to draining beta density on a
+        non-center atom (or atom 0) when MO mixing is unavailable.
         """
         dm = np.array(mf.get_init_guess(key="minao"), copy=True)
         if dm.ndim != 3 or dm.shape[0] != 2:
             raise ValueError("initial guess is not spin-resolved")
 
-        ao_start, ao_end = mol.aoslice_by_atom()[0][2:4]
+        dm_mix = self._homo_lumo_broken_symmetry_dm(mf, dm)
+        if dm_mix is not None:
+            return dm_mix
+
+        slices = mol.aoslice_by_atom()
+        target_idx = 0
+        try:
+            coords = np.asarray(mol.atom_coords(), dtype=float)
+            if coords.ndim == 2 and coords.shape == (len(slices), 3) and len(slices) > 1:
+                radii = np.linalg.norm(coords - coords.mean(axis=0), axis=1)
+                if float(radii.max()) > 1e-6:
+                    for idx in np.argsort(-radii):
+                        if slices[int(idx)][3] > slices[int(idx)][2]:
+                            target_idx = int(idx)
+                            break
+        except (AttributeError, TypeError, ValueError):
+            target_idx = 0
+
+        ao_start, ao_end = slices[target_idx][2:4]
         if ao_end <= ao_start:
             raise ValueError("first atom contributes no basis functions")
 
@@ -1381,7 +1571,10 @@ class PySCFWorker(QThread):
             )
             mol.stdout = stream
             mol.verbose = 4
-            mol.build()
+            # gto.M() already calls build() on a real PySCF Mole (_built is True);
+            # avoid building twice and duplicating the input dump in pyscf.out.
+            if getattr(mol, "_built", False) is not True:
+                mol.build()
         except (RuntimeError, ValueError) as e_mol:
             # e.g. a charge / multiplicity that the electron count forbids
             self.error_signal.emit(
@@ -1511,7 +1704,7 @@ class PySCFWorker(QThread):
         if cfg.get("scan_params"):
             header.append("# Scan Parameters:")
             header += [f"#   {k}: {v}" for k, v in cfg["scan_params"].items()]
-        if solvent != "None (Vacuum)":
+        if self._use_solvent(solvent):
             header.append(f"# Solvent: {solvent} (eps={eps_value})")
 
         body = self._input_script_body(
@@ -1548,7 +1741,11 @@ class PySCFWorker(QThread):
         b = [
             "",
             "import numpy as np",
-            "from pyscf import dft, gto, lib, scf",
+            (
+                "from pyscf import dft, gto, lib, scf, solvent"
+                if use_solvent
+                else "from pyscf import dft, gto, lib, scf"
+            ),
             *([f"lib.num_threads({int(n_threads)})"] if n_threads > 0 else []),
             "",
             f"ATOMS = {clean_atom_str!r}",
@@ -1598,14 +1795,41 @@ class PySCFWorker(QThread):
         if conv_tol is not None:
             b.append(f"    mf.conv_tol = {conv_tol}")
         b += ["    return mf", "", ""]
+        if self._wants_broken_symmetry(method_name):
+            b += [
+                "def broken_symmetry_guess(mf):",
+                "    # broken-symmetry guess: 45-deg HOMO-LUMO mixing (fallback: atom drain)",
+                "    dm0 = np.array(mf.get_init_guess(key='minao'), copy=True)",
+                "    s1e = mf.get_ovlp()",
+                "    fock = mf.get_fock(dm=dm0)",
+                "    mo_energy, mo_coeff = mf.eig(fock, s1e)",
+                "    mo_occ = mf.get_occ(mo_energy, mo_coeff)",
+                "    n_occ = int(np.count_nonzero(np.asarray(mo_occ[0]) > 0.5))",
+                "    nmo = mo_coeff[0].shape[1]",
+                "    if 0 < n_occ < nmo:",
+                "        c_a, c_b = mo_coeff[0].copy(), mo_coeff[1].copy()",
+                "        h_a, l_a = c_a[:, n_occ - 1].copy(), c_a[:, n_occ].copy()",
+                "        h_b, l_b = c_b[:, n_occ - 1].copy(), c_b[:, n_occ].copy()",
+                "        if float(h_a @ s1e @ h_b) < 0:",
+                "            h_b = -h_b",
+                "        if float(l_a @ s1e @ l_b) < 0:",
+                "            l_b = -l_b",
+                "        c_a[:, n_occ - 1] = (h_a + l_a) / np.sqrt(2.0)",
+                "        c_a[:, n_occ] = (h_a - l_a) / np.sqrt(2.0)",
+                "        c_b[:, n_occ - 1] = (h_b - l_b) / np.sqrt(2.0)",
+                "        c_b[:, n_occ] = (h_b + l_b) / np.sqrt(2.0)",
+                "        return mf.make_rdm1((c_a, c_b), mo_occ)",
+                "    a0, a1 = mf.mol.aoslice_by_atom()[0][2:4]",
+                "    dm0[1, a0:a1, a0:a1] = 0.0",
+                "    return dm0",
+                "",
+                "",
+            ]
         b.append("def run_scf(mf, dm0=None):")
         if self._wants_broken_symmetry(method_name):
             b += [
                 "    if dm0 is None:",
-                "        # broken-symmetry guess: beta density removed from atom 1",
-                "        dm0 = np.array(mf.get_init_guess(key='minao'), copy=True)",
-                "        a0, a1 = mf.mol.aoslice_by_atom()[0][2:4]",
-                "        dm0[1, a0:a1, a0:a1] = 0.0",
+                "        dm0 = broken_symmetry_guess(mf)",
             ]
         b += [
             "    mf.kernel(dm0=dm0)",
@@ -1660,7 +1884,15 @@ class PySCFWorker(QThread):
                 "print(mol.tostring(format='xyz'))",
                 "mf = make_mf(mol)",
                 "# stay on the SCF solution that was optimized",
-                "run_scf(mf, dm0=last_step['g_scanner'].base.make_rdm1())",
+                "dm_opt = last_step['g_scanner'].base.make_rdm1() if last_step.get('g_scanner') is not None else None",
+                "e_opt = last_step.get('energy')",
+                "run_scf(mf, dm0=dm_opt)",
+                (
+                    f"if e_opt is not None and (not mf.converged or "
+                    f"abs(mf.e_tot - e_opt) > {_SAME_STATE_KS if is_ks else _SAME_STATE_HF}):"
+                ),
+                "    mf.mo_coeff = mf.mo_occ = None",
+                "    run_scf(mf)",
             ]
         if "Frequency" in job_type:
             b += self._input_script_frequency(
@@ -1699,7 +1931,7 @@ class PySCFWorker(QThread):
                 "    # guess as well and keep the lower one.",
                 "    e_sym, conv_sym = mf.e_tot, mf.converged",
                 "    run_scf(mf)",
-                "    if mf.converged and mf.e_tot < e_sym - 1e-6:",
+                "    if mf.converged and (not conv_sym or mf.e_tot < e_sym - 1e-6):",
                 "        return mf",
                 "    run_scf(mf, dm0=dm_sym)",
                 "    mf.converged = mf.converged and conv_sym",
@@ -1802,10 +2034,38 @@ class PySCFWorker(QThread):
         ]
         if "Relaxed" in job_type:
             g_type = {"Angle": "angle", "Dihedral": "dihedral"}.get(stype, "distance")
+            if stype == "Angle":
+                measure_lines = [
+                    "    coords_ang = mol_opt.atom_coords(unit='Ang')",
+                    "    v1 = coords_ang[SCAN_ATOMS[0]] - coords_ang[SCAN_ATOMS[1]]",
+                    "    v2 = coords_ang[SCAN_ATOMS[2]] - coords_ang[SCAN_ATOMS[1]]",
+                    "    denom = float(np.linalg.norm(v1) * np.linalg.norm(v2))",
+                    "    actual_val = float(np.degrees(np.arccos(np.clip(np.dot(v1, v2) / denom, -1.0, 1.0)))) if denom > 1e-12 else float(val)",
+                ]
+            elif stype == "Dihedral":
+                measure_lines = [
+                    "    coords_ang = mol_opt.atom_coords(unit='Ang')",
+                    "    p0, p1, p2, p3 = (coords_ang[a] for a in SCAN_ATOMS)",
+                    "    b0, b1, b2 = p0 - p1, p2 - p1, p3 - p2",
+                    "    b1_norm = float(np.linalg.norm(b1))",
+                    "    if b1_norm > 1e-12:",
+                    "        b1_u = b1 / b1_norm",
+                    "        v = b0 - np.dot(b0, b1_u) * b1_u",
+                    "        w = b2 - np.dot(b2, b1_u) * b1_u",
+                    "        measured = float(np.degrees(np.arctan2(np.dot(np.cross(b1_u, v), w), np.dot(v, w))))",
+                    "        actual_val = float(val) + ((measured - float(val) + 180.0) % 360.0 - 180.0)",
+                    "    else:",
+                    "        actual_val = float(val)",
+                ]
+            else:
+                measure_lines = [
+                    "    coords_ang = mol_opt.atom_coords(unit='Ang')",
+                    "    actual_val = float(np.linalg.norm(coords_ang[SCAN_ATOMS[0]] - coords_ang[SCAN_ATOMS[1]]))",
+                ]
             b += [
                 "from pyscf.geomopt.geometric_solver import kernel as optimize",
                 "run_scf(mf)",
-                "dm = mf.make_rdm1()",
+                "dm = mf.make_rdm1() if mf.converged else None",
                 "mol = make_mol(ATOMS, symmetry=False)",
                 "for i, val in enumerate(SCAN_VALUES):",
                 "    with open(f'constraints_step_{i}.txt', 'w') as fh:",
@@ -1821,10 +2081,12 @@ class PySCFWorker(QThread):
                 "    )",
                 "    mf = make_mf(mol_opt)",
                 "    # stay on the SCF solution that was optimized",
-                "    scan_point_scf(mf, last_step['g_scanner'].base.make_rdm1())",
+                "    dm_opt = last_step['g_scanner'].base.make_rdm1() if last_step.get('g_scanner') is not None else dm",
+                "    scan_point_scf(mf, dm_opt)",
                 "    dm = mf.make_rdm1() if converged and mf.converged else dm",
                 "    mol = mol_opt",
-                "    energies.append((val, mf.e_tot, converged and mf.converged))",
+                *measure_lines,
+                "    energies.append((actual_val, mf.e_tot, converged and mf.converged))",
             ]
         else:
             setter = {
@@ -1845,8 +2107,11 @@ class PySCFWorker(QThread):
                 "rd.UpdatePropertyCache(strict=False)",
                 "Chem.GetSymmSSSR(rd)",
                 "conf = rd.GetConformer()",
+                "start_positions = [conf.GetAtomPosition(k) for k in range(rd.GetNumAtoms())]",
                 "dm = None",
                 "for val in SCAN_VALUES:",
+                "    for k, pos in enumerate(start_positions):",
+                "        conf.SetAtomPosition(k, pos)",
                 f"    {setter}",
                 "    atoms = [(a.GetSymbol(), tuple(conf.GetAtomPosition(a.GetIdx())))",
                 "             for a in rd.GetAtoms()]",
@@ -1890,8 +2155,15 @@ class PySCFWorker(QThread):
         if not self._stop_requested:
             # Points that failed or were dropped are otherwise only in the log.
             # Before the signals: the viewer reads it when it opens the scan.
-            done = len(results.get("scan_results") or []) >= int(scan_params["steps"])
-            self._write_job_status("completed" if done else "incomplete")
+            scan_results = results.get("scan_results") or []
+            done = len(scan_results) >= int(scan_params["steps"])
+            all_converged = bool(scan_results) and all(
+                r.get("converged", False) for r in scan_results
+            )
+            self._write_job_status(
+                "completed" if done else "incomplete",
+                all_converged=all_converged,
+            )
             self.result_signal.emit(results)
             self.finished_signal.emit()
 
@@ -1966,12 +2238,16 @@ class PySCFWorker(QThread):
                 "frequencies and thermochemistry at it are not reliable.\n"
             )
         mol_eq = self._align_to_start(mol_eq, getattr(mf, "mol", None))
+        if self._opt_state is not None and self._alignment_rotated():
+            # Kabsch alignment rotated mol_eq out of the optimizer's AO frame,
+            # so dm_opt is misaligned; keep e_opt for state verification only.
+            self._opt_state = (None, self._opt_state[1])
         self._apply_isotopes(mol_eq)
         coords = mol_eq.atom_coords(unit="Ang")
         xyz_lines = [f"{mol_eq.natm}", header]
         for i, c in enumerate(coords):
             xyz_lines.append(
-                f"{mol_eq.atom_symbol(i)} {c[0]:.6f} {c[1]:.6f} {c[2]:.6f}"
+                f"{_atom_symbol(mol_eq, i)} {c[0]:.6f} {c[1]:.6f} {c[2]:.6f}"
             )
         results["optimized_xyz"] = "\n".join(xyz_lines)
         return mol_eq
@@ -2004,23 +2280,39 @@ class PySCFWorker(QThread):
         """The SCF at the optimized geometry, on the solution the optimizer
         followed: a fresh guess can converge to another one, for which the
         geometry is not a stationary point."""
+        self._final_scf_matched_opt = True
         state = getattr(self, "_opt_state", None)
         if state is None:
             self._run_scf(mf, mol, method_name)
             return
         dm_opt, e_opt = state
         tol = _SAME_STATE_KS if "KS" in method_name else _SAME_STATE_HF
-        self._run_scf(mf, mol, method_name, dm0=dm_opt)
-        if abs(mf.e_tot - e_opt) <= tol:
-            return
-        # A frame turned far from the optimizer's makes dm_opt a poor guess.
-        e_seeded = mf.e_tot
-        mf.mo_coeff = mf.mo_occ = None  # else PySCF restarts from them
-        self._run_scf(mf, mol, method_name, force=True)
-        if abs(mf.e_tot - e_opt) <= tol:
-            return
-        if abs(e_seeded - e_opt) < abs(mf.e_tot - e_opt):
-            self._run_scf(mf, mol, method_name, dm0=dm_opt, force=True)
+        if dm_opt is not None:
+            self._run_scf(mf, mol, method_name, dm0=dm_opt)
+            conv_seeded = bool(getattr(mf, "converged", True))
+            e_seeded = mf.e_tot
+            if conv_seeded and abs(e_seeded - e_opt) <= tol:
+                return
+            # A frame turned far from the optimizer's makes dm_opt a poor guess.
+            mf.mo_coeff = mf.mo_occ = None  # else PySCF restarts from them
+            self._run_scf(mf, mol, method_name, force=True)
+            conv_fresh = bool(getattr(mf, "converged", True))
+            if conv_fresh and abs(mf.e_tot - e_opt) <= tol:
+                return
+            # Never revert from a converged fresh SCF to an unconverged seeded SCF.
+            should_revert = (conv_seeded and not conv_fresh) or (
+                conv_seeded == conv_fresh
+                and _closer_energy(e_seeded, mf.e_tot, e_opt)
+            )
+            if should_revert:
+                self._run_scf(mf, mol, method_name, dm0=dm_opt, force=True)
+        else:
+            # Alignment rotated mol_eq out of the optimizer's frame: run fresh
+            # (or broken-symmetry) SCF instead of seeding misaligned dm_opt.
+            self._run_scf(mf, mol, method_name)
+            if bool(getattr(mf, "converged", True)) and abs(mf.e_tot - e_opt) <= tol:
+                return
+        self._final_scf_matched_opt = False
         self._log(
             f"WARNING: the SCF at the optimized geometry ({mf.e_tot:.6f} Eh) did not "
             f"return to the solution that was optimized ({e_opt:.6f} Eh). The energy, "
@@ -2028,11 +2320,19 @@ class PySCFWorker(QThread):
             "geometry.\n"
         )
 
+    def _alignment_rotated(self, tol=1e-2):
+        """True when the most recent _align_to_start applied a non-trivial rotation."""
+        rot = getattr(self, "_last_align_rot", None)
+        if rot is None:
+            return False
+        return float(np.linalg.norm(np.asarray(rot, dtype=float) - np.eye(3))) > tol
+
     def _align_to_start(self, mol_eq, mol_start):
         """mol_eq rigidly moved onto the starting geometry. Optimizers may
         translate/rotate the structure (with point-group symmetry geomeTRIC
         does), which would shift the molecule in the editor and misplace
         cubes against it; internal coordinates and energies are unchanged."""
+        self._last_align_rot = np.eye(3)
         if mol_start is None:
             return mol_eq
         try:
@@ -2045,9 +2345,10 @@ class PySCFWorker(QThread):
                 or len(final) < 2
             ):
                 return mol_eq
-            aligned = kabsch_align(final, start)
+            aligned, rot = _kabsch_transform(final, start)
             if np.abs(aligned - final).max() < 1e-8:
                 return mol_eq
+            self._last_align_rot = rot
             return mol_eq.set_geom_(aligned, unit="Bohr", inplace=False)
         except (ValueError, TypeError, AttributeError, np.linalg.LinAlgError) as exc:
             logger.info("optimized structure not aligned: %s", exc)
@@ -2071,10 +2372,7 @@ class PySCFWorker(QThread):
                 )
                 mf.kernel()
             else:
-                self._log(
-                    "Applying symmetry-broken initial guess "
-                    "(beta density removed from atom 1)...\n"
-                )
+                self._log("Applying symmetry-broken initial guess...\n")
                 mf.kernel(dm0=dm0)
         elif dm0 is not None:
             mf.kernel(dm0=dm0)
@@ -2115,34 +2413,81 @@ class PySCFWorker(QThread):
             return
         mf.kernel(dm0=dm_bs)
         self._check_stop()
-        if getattr(mf, "converged", True) and mf.e_tot < e_sym - 1e-6:
-            self._log("broken-symmetry solution is lower; following it. ")
+        if getattr(mf, "converged", True) and (not conv_sym or mf.e_tot < e_sym - 1e-6):
+            self._log(
+                "broken-symmetry solution converged; following it. "
+                if not conv_sym
+                else "broken-symmetry solution is lower; following it. "
+            )
             return
         mf.kernel(dm0=dm_sym)  # back to the symmetric solution
         self._check_stop()
         if not conv_sym:
             mf.converged = False
 
-    def _relaxed_point_scf(self, mf, mol, method_name, dm_prev, opt_state):
+    def _relaxed_point_scf(
+        self, mf, mol, method_name, dm_prev, opt_state, warn_mismatch=True
+    ):
         """SCF at a relaxed scan point, on the solution its optimizer followed
-        (see _run_final_scf); a lower broken-symmetry one is still taken."""
+        (see _run_final_scf); a lower broken-symmetry one is still taken.
+
+        Returns True when the final SCF converged on the optimizer's state
+        (or when no optimizer state was recorded)."""
         if opt_state is None:
             self._scan_point_scf(mf, mol, method_name, dm_prev)
-            return
+            return bool(getattr(mf, "converged", True))
         dm_opt, e_opt = opt_state
         tol = _SAME_STATE_KS if "KS" in method_name else _SAME_STATE_HF
-        self._scan_point_scf(mf, mol, method_name, dm_opt)
-        e_seeded = mf.e_tot
-        if e_seeded > e_opt + tol:
-            self._scan_point_scf(mf, mol, method_name, dm_prev)
-            if abs(e_seeded - e_opt) < abs(mf.e_tot - e_opt):
-                self._scan_point_scf(mf, mol, method_name, dm_opt)
-        if abs(mf.e_tot - e_opt) > tol:
+
+        first_seed = dm_opt if dm_opt is not None else dm_prev
+        self._scan_point_scf(mf, mol, method_name, first_seed)
+        e_best = mf.e_tot
+        conv_best = bool(getattr(mf, "converged", True))
+        best_seed = first_seed
+        last_is_best = True
+
+        if not conv_best or e_best > e_opt + tol:
+            if dm_opt is not None and dm_prev is not None:
+                self._scan_point_scf(mf, mol, method_name, dm_prev)
+                e_alt = mf.e_tot
+                conv_alt = bool(getattr(mf, "converged", True))
+                better = (conv_alt and not conv_best) or (
+                    conv_alt == conv_best and _closer_energy(e_alt, e_best, e_opt)
+                )
+                if better:
+                    e_best, conv_best, best_seed = e_alt, conv_alt, dm_prev
+                    last_is_best = True
+                else:
+                    last_is_best = False
+
+            # Fresh-guess fallback if still unconverged (or rotated & dm_prev missed).
+            if first_seed is not None and (
+                not conv_best or (dm_opt is None and e_best > e_opt + tol)
+            ):
+                mf.mo_coeff = mf.mo_occ = None
+                self._scan_point_scf(mf, mol, method_name, None)
+                e_fresh = mf.e_tot
+                conv_fresh = bool(getattr(mf, "converged", True))
+                better = (conv_fresh and not conv_best) or (
+                    conv_fresh == conv_best and _closer_energy(e_fresh, e_best, e_opt)
+                )
+                if better:
+                    e_best, conv_best, best_seed = e_fresh, conv_fresh, None
+                    last_is_best = True
+                else:
+                    last_is_best = False
+
+            if not last_is_best:
+                self._scan_point_scf(mf, mol, method_name, best_seed)
+
+        matched = bool(getattr(mf, "converged", True)) and abs(mf.e_tot - e_opt) <= tol
+        if not matched and warn_mismatch:
             self._log(
                 f"  WARNING: the final SCF ({mf.e_tot:.6f} Eh) is on another solution "
                 f"than the optimization of this point ({e_opt:.6f} Eh); the geometry "
                 "was not relaxed for it.\n"
             )
+        return matched
 
     def _hessian(self, mf, mol):
         """Analytic or (by choice) finite-difference Hessian. Raises
@@ -2155,8 +2500,14 @@ class PySCFWorker(QThread):
         if self._wants_numerical_hessian():
             dipoles = []
             mf_fd, mol_fd = self._without_symmetry(mf, mol)
-            h_fd = self._numerical_hessian_obj(mf_fd, mol_fd, dipoles=dipoles)
-            hess = h_fd.kernel()
+            orig_chk = getattr(mf_fd, "chkfile", None)
+            try:
+                h_fd = self._numerical_hessian_obj(mf_fd, mol_fd, dipoles=dipoles)
+                hess = h_fd.kernel()
+            finally:
+                if orig_chk is not None and getattr(mf_fd, "chkfile", None) is None:
+                    with contextlib.suppress(AttributeError):
+                        mf_fd.chkfile = orig_chk
             self._dip_deriv = self._dipole_derivatives_from_fd(
                 dipoles, mol.natm, float(getattr(h_fd, "displacement", 1e-3))
             )
@@ -2239,9 +2590,14 @@ class PySCFWorker(QThread):
                 "WARNING: SCF did not converge before Frequency Analysis. Results may be inaccurate.\n"
             )
 
-        # Only a converged optimisation guarantees a stationary point.
+        # Only a converged optimisation whose final SCF stayed on the same
+        # electronic state guarantees a stationary point.
         stationary = True
-        if results.get("opt_converged") is not True:
+        if not (
+            results.get("opt_converged") is True
+            and bool(getattr(mf, "converged", True))
+            and getattr(self, "_final_scf_matched_opt", True) is True
+        ):
             stationary = self._check_stationary(mf)
 
         self._log("Calculating Hessian...\n")
@@ -2376,8 +2732,9 @@ class PySCFWorker(QThread):
                 getattr(td_obj, "singlet", True) is not False
             )
             tddft_list = self._tddft_rows(td_obj, mf.e_tot, 1 if singlets else None)
-            results["tddft_data"] = tddft_list
-            self._save_tddft(tddft_list)
+            sanitized_tddft = _json_safe(tddft_list)
+            self._save_tddft(sanitized_tddft)
+            results["tddft_data"] = sanitized_tddft
         except InterruptedError:
             raise
         except Exception as e_td:  # noqa: BLE001 -- a failed TDDFT must not lose the SCF result
@@ -2417,11 +2774,11 @@ class PySCFWorker(QThread):
         """Per-state rows (logged as a table): eV, nm, oscillator strength.
         multiplicity: that of all the states, or None when it is not known."""
         energies_exc = _as_list(td_obj.e_tot)
-        if isinstance(energies_exc, float):
+        if isinstance(energies_exc, (int, float, complex, np.number)):
             energies_exc = [energies_exc]
         try:
             oscs = _as_list(td_obj.oscillator_strength())
-            if isinstance(oscs, float):
+            if isinstance(oscs, (int, float, complex, np.number)):
                 oscs = [oscs]
         except Exception as exc:  # noqa: BLE001 -- oscillator strengths are optional
             # None, not 0.0: that would read as a dark state
@@ -2431,13 +2788,28 @@ class PySCFWorker(QThread):
         # td.e holds the excitation energies directly; fall back to
         # differencing total energies only without it.
         exc_au = getattr(td_obj, "e", None)
-        if exc_au is None or np.ndim(exc_au) != 1:
+        if isinstance(exc_au, (int, float, complex, np.number)) or (
+            isinstance(exc_au, np.ndarray) and exc_au.ndim == 0
+        ):
+            exc_au = [exc_au.item() if hasattr(exc_au, "item") else exc_au]
+        elif exc_au is None or np.ndim(exc_au) != 1:
             exc_au = [e - e_ground for e in energies_exc]
 
         def _exc_to_float(val):
+            if val is None:
+                return float("nan")
             if isinstance(val, (complex, np.complexfloating)):
-                return float("nan") if abs(val.imag) > 1e-12 else float(val.real)
-            return float(val)
+                if (
+                    abs(val.imag) > 1e-12
+                    or not math.isfinite(val.real)
+                    or not math.isfinite(val.imag)
+                ):
+                    return float("nan")
+                return float(val.real)
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                return float("nan")
 
         exc_au = [_exc_to_float(x) for x in exc_au]
 
@@ -2479,14 +2851,26 @@ class PySCFWorker(QThread):
                     n_negative += 1
                 else:
                     n_near_zero += 1
-            osc = oscs[i] if i < len(oscs) else None
-            osc_txt = f"{'n/a':<10}" if osc is None else f"{osc:<10.4f}"
+            raw_osc = oscs[i] if i < len(oscs) else None
+            if raw_osc is None or not math.isfinite(exc_ev) or exc_ev <= 0:
+                osc = None
+            else:
+                osc_f = _exc_to_float(raw_osc)
+                osc = osc_f if math.isfinite(osc_f) else None
+            osc_txt = (
+                f"{osc:<10.4f}"
+                if isinstance(osc, (int, float))
+                and not isinstance(osc, bool)
+                and math.isfinite(osc)
+                else f"{'n/a':<10}"
+            )
             mark = "" if conv[i] else "  (not converged)"
             self._log(f"{i + 1:<6} {ev_txt} {nm_txt} {osc_txt}{mark}\n")
+            e_tot_f = _exc_to_float(e_exc_tot)
             rows.append(
                 {
                     "state": i + 1,
-                    "energy_total": _exc_to_float(e_exc_tot),
+                    "energy_total": e_tot_f if math.isfinite(e_tot_f) else None,
                     "excitation_energy_ev": exc_ev,
                     "wavelength_nm": exc_nm,
                     "oscillator_strength": osc,
@@ -2525,19 +2909,25 @@ class PySCFWorker(QThread):
                     ev = r["excitation_energy_ev"]
                     ev_txt = (
                         f"{ev:<12.4f}"
-                        if ev is not None and math.isfinite(ev)
+                        if isinstance(ev, (int, float))
+                        and not isinstance(ev, bool)
+                        and math.isfinite(ev)
                         else f"{'n/a':<12}"
                     )
                     nm = r["wavelength_nm"]
                     nm_txt = (
                         f"{nm:<12.2f}"
-                        if nm is not None and math.isfinite(nm)
+                        if isinstance(nm, (int, float))
+                        and not isinstance(nm, bool)
+                        and math.isfinite(nm)
                         else f"{'n/a':<12}"
                     )
                     osc = r["oscillator_strength"]
                     osc_txt = (
                         f"{osc:<10.4f}"
-                        if osc is not None and math.isfinite(osc)
+                        if isinstance(osc, (int, float))
+                        and not isinstance(osc, bool)
+                        and math.isfinite(osc)
                         else f"{'n/a':<10}"
                     )
                     mark = "" if r.get("converged", True) else "  (not converged)"
@@ -2592,11 +2982,13 @@ class PySCFWorker(QThread):
             ab = rohf_alpha_beta_energies(mf.mo_energy)
             if ab is not None:
                 results["mo_energy_ab"] = ab
+        scf_converged = bool(getattr(mf, "converged", True))
         results.update(
             {
                 "mo_energy": mo_energy,
                 "mo_occ": mo_occ,
                 "scf_type": scf_type,
+                "scf_converged": scf_converged,
                 "chkfile": chk_path,
                 "out_dir": self.out_dir,
                 "cube_files": [],
@@ -2604,9 +2996,10 @@ class PySCFWorker(QThread):
         )
         self._log(f"Checkpoint saved to: {chk_path}\n")
         converged = results.get("opt_converged")
-        self._write_job_status(
-            "completed", **({} if converged is None else {"opt_converged": converged})
-        )
+        extra_status = {"scf_converged": scf_converged}
+        if converged is not None:
+            extra_status["opt_converged"] = converged
+        self._write_job_status("completed", **extra_status)
         self.result_signal.emit(results)
         self.finished_signal.emit()
 
@@ -2753,7 +3146,6 @@ class PySCFWorker(QThread):
                     verbose=0,
                     max_memory=self.config.get("memory", 4000),
                 )
-                mol_step.build()
 
                 # Single-point energy on a fresh mf, seeded from the last
                 # converged neighbour so the whole profile stays on one SCF
@@ -2838,13 +3230,13 @@ class PySCFWorker(QThread):
 
         # Save CSV
         csv_path = os.path.join(self.out_dir, "scan_results.csv")
-        with open(csv_path, "w") as f:
+        with open(csv_path, "w", encoding="utf-8") as f:
             f.write("\n".join(csv_lines))
         self._log(f"Scan results saved to {csv_path}\n")
 
         # Save Trajectory XYZ
         traj_path = os.path.join(self.out_dir, "scan_trajectory.xyz")
-        with open(traj_path, "w") as f:
+        with open(traj_path, "w", encoding="utf-8") as f:
             f.write("\n".join(trajectory))
 
     def run_relaxed_scan(self, mol, mf, params, results):
@@ -2873,7 +3265,7 @@ class PySCFWorker(QThread):
 
         # Current geometry as starting point
         current_coords = mol.atom_coords(unit="Ang")
-        current_symbols = [mol.atom_symbol(k) for k in range(mol.natm)]
+        current_symbols = [_atom_symbol(mol, k) for k in range(mol.natm)]
 
         # Ensure geometric is available
         try:
@@ -2888,7 +3280,12 @@ class PySCFWorker(QThread):
         if not mf.e_tot:
             self._log("Ensuring initial SCF convergence before scanning...\n")
             self._run_scf(mf, mol, method_name)
-        dm_prev = mf.make_rdm1() if getattr(mf, "converged", False) else None
+        init_conv = bool(getattr(mf, "converged", False))
+        dm_prev = mf.make_rdm1() if init_conv else None
+        init_chk = getattr(mf, "chkfile", None)
+        last_good_chk = (
+            init_chk if init_conv and init_chk and os.path.exists(init_chk) else None
+        )
         failure = None  # the last point that failed or was dropped, if any
 
         for i, val in enumerate(scan_values):
@@ -2919,7 +3316,7 @@ class PySCFWorker(QThread):
             const_str += f"{g_type} {atom_str} {val:.6f}\n"
 
             const_file = os.path.join(self.out_dir, f"constraints_step_{i}.txt")
-            with open(const_file, "w") as f:
+            with open(const_file, "w", encoding="utf-8") as f:
                 f.write(const_str)
 
             self._log(f"  Constraint: {g_type} {atom_str} = {val:.6f}\n")
@@ -2951,23 +3348,11 @@ class PySCFWorker(QThread):
                 step_chk = os.path.join(self.out_dir, f"scan_step_{i}.chk")
                 step_mf.chkfile = step_chk
 
-                # --- Initialization Strategy: Seed from previous step ---
+                # --- Initialization Strategy: Seed from last converged step ---
                 try:
-                    src_chk = None
-                    if i == 0:
-                        # Use the main mf checkpoint (which we ensured is converged above)
-                        if os.path.exists(mf.chkfile):
-                            src_chk = mf.chkfile
-                    else:
-                        # Use previous step's checkpoint
-                        prev_chk = os.path.join(self.out_dir, f"scan_step_{i - 1}.chk")
-                        if os.path.exists(prev_chk):
-                            src_chk = prev_chk
-
-                    if src_chk:
-                        shutil.copyfile(src_chk, step_chk)
+                    if last_good_chk and os.path.exists(last_good_chk):
+                        shutil.copyfile(last_good_chk, step_chk)
                         step_mf.init_guess = "chkfile"
-                        # self._log(f"  > Seeding guess from {os.path.basename(src_chk)}\n")
                 except (OSError, shutil.Error) as e_seed:
                     self._log(f"  Warning: Failed to seed initial guess: {e_seed}\n")
                 # --------------------------------------------------------
@@ -2983,6 +3368,8 @@ class PySCFWorker(QThread):
                 opt_conv = bool(opt_conv)
                 # Keep the trajectory in the editor's frame (no drift).
                 mol_eq = self._align_to_start(mol_eq, step_mol)
+                if opt_state is not None and self._alignment_rotated():
+                    opt_state = (None, opt_state[1])
                 if not opt_conv:
                     self._log(
                         "  ** CONSTRAINED OPTIMIZATION NOT CONVERGED **: this "
@@ -2996,17 +3383,69 @@ class PySCFWorker(QThread):
                 try:
                     # reset(), not `.mol =`: the DFT grids and the solvent
                     # cavity are only rebuilt for the new geometry by reset().
+                    tol = _SAME_STATE_KS if "KS" in method_name else _SAME_STATE_HF
                     step_mf.reset(mol_eq)
-                    self._relaxed_point_scf(
-                        step_mf, mol_eq, method_name, dm_prev, opt_state
+                    matched = self._relaxed_point_scf(
+                        step_mf,
+                        mol_eq,
+                        method_name,
+                        dm_prev,
+                        opt_state,
+                        warn_mismatch=False,
                     )
+                    # Coulson-Fischer crossing: if final SCF found a converged
+                    # lower-energy solution (e.g. broken symmetry), re-optimize
+                    # the geometry once on that electronic state.
+                    if (
+                        opt_state is not None
+                        and bool(getattr(step_mf, "converged", True))
+                        and step_mf.e_tot < opt_state[1] - tol
+                    ):
+                        self._log(
+                            f"  Lower-energy SCF solution found ({step_mf.e_tot:.6f} vs "
+                            f"{opt_state[1]:.6f} Eh); re-optimizing geometry on it...\n"
+                        )
+                        dm_bs = None
+                        try:
+                            dm_bs = step_mf.make_rdm1()
+                        except Exception:  # noqa: BLE001 -- seed is optional
+                            dm_bs = dm_prev
+                        last_step2, on_step2 = self._step_recorder()
+                        opt_conv, mol_eq = optimize(
+                            step_mf, constraints=const_file, callback=on_step2
+                        )
+                        opt_state = self._last_scf_state(last_step2)
+                        opt_conv = bool(opt_conv)
+                        mol_eq = self._align_to_start(mol_eq, step_mol)
+                        if opt_state is not None and self._alignment_rotated():
+                            opt_state = (None, opt_state[1])
+                        step_mf.reset(mol_eq)
+                        matched = self._relaxed_point_scf(
+                            step_mf,
+                            mol_eq,
+                            method_name,
+                            dm_bs if dm_bs is not None else dm_prev,
+                            opt_state,
+                            warn_mismatch=True,
+                        )
+                    elif not matched and opt_state is not None:
+                        self._log(
+                            f"  WARNING: the final SCF ({step_mf.e_tot:.6f} Eh) is on another solution "
+                            f"than the optimization of this point ({opt_state[1]:.6f} Eh); the geometry "
+                            "was not relaxed for it.\n"
+                        )
+
                     e_tot = step_mf.e_tot
                     self._check_stop()
                     step_converged = (
-                        bool(getattr(step_mf, "converged", True)) and opt_conv
+                        bool(getattr(step_mf, "converged", True))
+                        and opt_conv
+                        and matched
                     )
                     if step_converged:
                         dm_prev = step_mf.make_rdm1()
+                        if os.path.exists(step_chk):
+                            last_good_chk = step_chk
                     self._log(f"  ✓ Final optimized energy: {e_tot:.8f} Ha\n")
                 # a failed point is reported and dropped, never fatal to the scan
                 except InterruptedError:
@@ -3024,7 +3463,7 @@ class PySCFWorker(QThread):
 
                 # Capture optimized geometry
                 current_coords = mol_eq.atom_coords(unit="Ang")
-                current_symbols = [mol_eq.atom_symbol(k) for k in range(mol_eq.natm)]
+                current_symbols = [_atom_symbol(mol_eq, k) for k in range(mol_eq.natm)]
 
                 # Measure the actual coordinate value from optimized geometry
                 # (may differ slightly from target constraint)
@@ -3042,11 +3481,12 @@ class PySCFWorker(QThread):
                         p3 = current_coords[atoms[2]]
                         v1 = p1 - p2
                         v2 = p3 - p2
-                        cos_angle = np.dot(v1, v2) / (
-                            np.linalg.norm(v1) * np.linalg.norm(v2)
-                        )
-                        actual_val = np.degrees(
-                            np.arccos(np.clip(cos_angle, -1.0, 1.0))
+                        denom = float(np.linalg.norm(v1) * np.linalg.norm(v2))
+                        if denom <= 1e-12:
+                            raise ValueError("Coincident atoms in angle measurement")
+                        cos_angle = float(np.dot(v1, v2)) / denom
+                        actual_val = float(
+                            np.degrees(np.arccos(np.clip(cos_angle, -1.0, 1.0)))
                         )
                     elif stype == "Dihedral":
                         # Use RDKit to calculate dihedral angle (ensures correct convention)
@@ -3145,13 +3585,13 @@ class PySCFWorker(QThread):
 
         # Save CSV
         csv_path = os.path.join(self.out_dir, "scan_results.csv")
-        with open(csv_path, "w") as f:
+        with open(csv_path, "w", encoding="utf-8") as f:
             f.write("\n".join(csv_lines))
         self._log(f"\nScan results saved to {csv_path}\n")
 
         # Save Trajectory XYZ
         traj_path = os.path.join(self.out_dir, "scan_trajectory.xyz")
-        with open(traj_path, "w") as f:
+        with open(traj_path, "w", encoding="utf-8") as f:
             f.write("\n".join(trajectory))
         self._log(f"Scan trajectory saved to {traj_path}\n")
 
@@ -3200,8 +3640,8 @@ class PropertyWorker(QThread):
         occ = np.asarray(mo_occ, dtype=float)
         if occ.ndim == 2:
             return hf.make_rdm1(mo_coeff, occ[0]), hf.make_rdm1(mo_coeff, occ[1])
-        occ_a = (occ > 0.5).astype(float)
-        occ_b = (occ > 1.5).astype(float)
+        occ_a = np.clip(occ, 0.0, 1.0)
+        occ_b = np.clip(occ - 1.0, 0.0, 1.0)
         return hf.make_rdm1(mo_coeff, occ_a), hf.make_rdm1(mo_coeff, occ_b)
 
     @staticmethod
@@ -3215,27 +3655,72 @@ class PropertyWorker(QThread):
         for i, occ_val in enumerate(occs):
             if occ_val > threshold:
                 homo_idx = i
-        return homo_idx, homo_idx + 1
+        lumo_idx = homo_idx + 1
+        for i, occ_val in enumerate(occs):
+            if occ_val <= threshold:
+                lumo_idx = i
+                break
+        return homo_idx, lumo_idx
 
     @staticmethod
-    def orbital_index(task, homo_idx, lumo_idx):
+    def orbital_index(task, homo_idx, lumo_idx, occ=None):
         """0-based MO index for a task string (spin suffix already removed):
-        "HOMO", "LUMO+1", "HOMO-2", "MO 15" / "15" (1-based), "#14"
-        (0-based) or "MO 15_HOMO-1" (1-based, label informational)."""
-        m = re.search(r"MO\s+(\d+)_([A-Za-z0-9+-]+)", task)
+        "HOMO", "SOMO", "LUMO+1", "HOMO-2", "SOMO-1", "MO 15" / "15" (1-based),
+        "#14" (0-based) or "MO 15_HOMO-1" (1-based, label informational)."""
+        text = task.strip()
+        m = re.search(r"MO\s+(\d+)_([A-Za-z0-9+-]+)", text)
         if m:
             return int(m.group(1)) - 1
-        for name, base in (("HOMO", homo_idx), ("LUMO", lumo_idx)):
-            if name in task:
-                if "+" in task:
-                    return base + int(task.split("+")[1])
-                if "-" in task:
-                    return base - int(task.split("-")[1])
-                return base
-        if "MO" in task or task.isdigit() or task.startswith("#"):
-            digits = re.sub(r"\D", "", task)
-            if digits:
-                return int(digits) if task.startswith("#") else int(digits) - 1
+
+        occ_1d = None
+        if occ is not None and np.ndim(occ) == 1:
+            occ_1d = np.asarray(occ, dtype=float)
+
+        m_rel = re.fullmatch(
+            r"(SOMO|HOMO|LUMO)(?:\s*([+-])\s*(\d+))?", text, re.IGNORECASE
+        )
+        if m_rel:
+            kind = m_rel.group(1).upper()
+            sign = m_rel.group(2)
+            offset = int(m_rel.group(3)) if m_rel.group(3) is not None else 0
+            delta = -offset if sign == "-" else offset
+
+            if kind == "SOMO":
+                if occ_1d is None:
+                    raise ValueError(
+                        f"SOMO requested without open-shell occupations: {task}"
+                    )
+                somo_indices = np.flatnonzero(np.abs(occ_1d - 1.0) < 0.1)
+                if len(somo_indices) == 0:
+                    raise ValueError(
+                        f"No singly occupied orbital (SOMO) for task: {task}"
+                    )
+                if delta <= 0 and len(somo_indices) - 1 + delta >= 0:
+                    return int(somo_indices[len(somo_indices) - 1 + delta])
+                return int(somo_indices[-1]) + delta
+
+            if kind == "HOMO":
+                if occ_1d is not None and np.any(np.abs(occ_1d - 1.0) < 0.1):
+                    doubly = np.flatnonzero(occ_1d > 1.5)
+                    if len(doubly) == 0:
+                        raise ValueError(
+                            f"No doubly occupied orbital (HOMO) for task: {task}"
+                        )
+                    if delta <= 0 and len(doubly) - 1 + delta >= 0:
+                        return int(doubly[len(doubly) - 1 + delta])
+                    return int(doubly[-1]) + delta
+                return homo_idx + delta
+
+            return lumo_idx + delta
+
+        m_hash = re.fullmatch(r"#(\d+)", text)
+        if m_hash:
+            return int(m_hash.group(1))
+
+        m_mo = re.fullmatch(r"(?:MO\s*)?(\d+)", text, re.IGNORECASE)
+        if m_mo:
+            return int(m_mo.group(1)) - 1
+
         raise ValueError(f"Unknown task format: {task}")
 
     @staticmethod
@@ -3249,10 +3734,18 @@ class PropertyWorker(QThread):
             if singly[idx]:
                 n_above = int(np.count_nonzero(singly[idx + 1 :]))
                 return "SOMO" if n_above == 0 else f"SOMO-{n_above}"
-            if idx <= homo_idx:
-                # doubly occupied below the SOMOs: counted from the highest
-                diff = int(np.count_nonzero(~singly[idx + 1 : homo_idx + 1]))
-                return "HOMO" if diff == 0 else f"HOMO-{diff}"
+            if occ_f[idx] > 0.1:
+                doubly = occ_f > 1.5
+                if doubly[idx]:
+                    diff = int(np.count_nonzero(doubly[idx + 1 :]))
+                    return "HOMO" if diff == 0 else f"HOMO-{diff}"
+                if idx <= homo_idx:
+                    diff = homo_idx - idx
+                    return "HOMO" if diff == 0 else f"HOMO-{diff}"
+            else:
+                unocc = occ_f <= 0.1
+                diff = int(np.count_nonzero(unocc[:idx]))
+                return "LUMO" if diff == 0 else f"LUMO+{diff}"
         if idx <= homo_idx:
             diff = homo_idx - idx
             return "HOMO" if diff == 0 else f"HOMO-{diff}"
@@ -3287,6 +3780,12 @@ class PropertyWorker(QThread):
         mol.verbose = 4
 
         scf_data = scf.chkfile.load(self.chkfile, "scf")
+        if (
+            not isinstance(scf_data, dict)
+            or "mo_coeff" not in scf_data
+            or "mo_occ" not in scf_data
+        ):
+            raise ValueError("Checkpoint contains no SCF orbital data.")
         mo_coeff = scf_data["mo_coeff"]
         mo_occ = scf_data["mo_occ"]
 
@@ -3363,8 +3862,9 @@ class PropertyWorker(QThread):
             occ = mo_occ[0] if np.ndim(mo_occ) == 2 else mo_occ
         homo_idx, lumo_idx = self._find_homo_lumo_1d(occ, 0.1)
 
+        rohf_occ = None if is_uhf or np.ndim(mo_occ) != 1 else occ
         try:
-            idx = self.orbital_index(task, homo_idx, lumo_idx)
+            idx = self.orbital_index(task, homo_idx, lumo_idx, occ=rohf_occ)
         except (ValueError, IndexError) as e:
             self._log(f"Error parsing orbital: {task} ({e})\n")
             return []
@@ -3373,9 +3873,7 @@ class PropertyWorker(QThread):
             return []
 
         # restricted open-shell: name a SOMO "SOMO", as the diagram does
-        label = self.relative_label(
-            idx, homo_idx, lumo_idx, None if is_uhf or np.ndim(mo_occ) != 1 else occ
-        )
+        label = self.relative_label(idx, homo_idx, lumo_idx, rohf_occ)
         spin_char = ("b" if use_beta else "a") if is_uhf else ""
         fname = f"{idx + 1:03d}{spin_char}_{label}.cube"  # 1-based in the name
         f_path = self._unique_path(os.path.join(self.out_dir, fname))
@@ -3416,7 +3914,7 @@ class LoadWorker(QThread):
         to raise KeyError as soon as the viewer asked for r["energy"].
         """
         scan_res = []
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             for row in csv.DictReader(f):
                 item = {}
                 for k, v in row.items():
@@ -3461,7 +3959,9 @@ class LoadWorker(QThread):
         coords = mol.atom_coords(unit="Ang")
         xyz_lines = [f"{mol.natm}", "Loaded from Checkpoint"]
         for i, c in enumerate(coords):
-            xyz_lines.append(f"{mol.atom_symbol(i)} {c[0]:.6f} {c[1]:.6f} {c[2]:.6f}")
+            xyz_lines.append(
+                f"{_atom_symbol(mol, i)} {c[0]:.6f} {c[1]:.6f} {c[2]:.6f}"
+            )
         out = {
             "mo_energy": mo_energy,
             "mo_occ": mo_occ,
@@ -3469,6 +3969,11 @@ class LoadWorker(QThread):
             "loaded_xyz": "\n".join(xyz_lines),
             "chkfile": self.chkfile,
         }
+        mol_charge = getattr(mol, "charge", None)
+        if isinstance(mol_charge, (int, np.integer)) and not isinstance(
+            mol_charge, bool
+        ):
+            out["charge"] = int(mol_charge)
         if scf_type == "ROKS":
             try:
                 ab = lib.chkfile.load(self.chkfile, _CHK_MO_ENERGY_AB)
