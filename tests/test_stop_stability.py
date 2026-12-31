@@ -453,12 +453,24 @@ class TestStopCalculationSequence(unittest.TestCase):
         tab.worker = None
         CalcTab.stop_calculation(tab)  # must not raise or hang
 
-    def test_stop_with_idle_worker_returns_immediately(self):
-        tab, worker, _ = self._make_tab()
+    def test_stop_with_idle_worker_marks_stopped_and_returns_immediately(self):
+        tab, worker, stream = self._make_tab()
         worker.isRunning.return_value = False
         CalcTab.stop_calculation(tab)
-        worker._stop_requested  # should still be False
-        self.assertFalse(worker._stop_requested)
+        # Always marked stopped so queued signals from a just-exited worker are ignored
+        self.assertTrue(worker._stop_requested)
+        # Does not spam logs, close stream, or disconnect when already exited
+        tab.log.assert_not_called()
+        stream.close.assert_not_called()
+        worker.log_signal.disconnect.assert_not_called()
+
+    def test_repeated_stop_does_not_spam_logs(self):
+        tab, _worker, stream = self._make_tab()
+        CalcTab.stop_calculation(tab)
+        first_log_count = tab.log.call_count
+        CalcTab.stop_calculation(tab)
+        self.assertEqual(tab.log.call_count, first_log_count)
+        stream.close.assert_called_once()
 
     def test_stop_sets_stop_requested(self):
         tab, worker, _ = self._make_tab()

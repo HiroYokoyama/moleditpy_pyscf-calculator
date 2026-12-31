@@ -32,7 +32,11 @@ class ScanDialog(QDialog):
         # Scan Parameters
         self.selected_atoms = []
         self.order_unknown = False
+        self.scan_type = None
         self.scan_params = {}  # {type, atoms, start, end, steps}
+        self._cleaned_up = False
+        self._accepted = False
+        self._touched_3d_selection = False
 
         self.setWindowTitle("Surface Scan Setup")
         self.resize(650, 350)
@@ -49,6 +53,7 @@ class ScanDialog(QDialog):
                         # Restore Unordered Set (for visual highlighting)
                         if e3d and hasattr(e3d, "selected_atoms_3d"):
                             e3d.selected_atoms_3d = set(self.selected_atoms)
+                            self._touched_3d_selection = True
 
                         # Restore ORDERED List (crucial for Angle/Dihedral definition)
                         if e3d and hasattr(e3d, "selected_atoms_for_measurement"):
@@ -231,6 +236,7 @@ class ScanDialog(QDialog):
                 "told from the bonds. Pick the atoms in order with the "
                 "measurement tool."
             )
+            self.scan_type = None
             self.grp_params.setEnabled(False)
             self.btn_ok.setEnabled(False)
             self.lbl_type.setText("Type: -")
@@ -242,6 +248,7 @@ class ScanDialog(QDialog):
             self.btn_ok.setEnabled(True)
             self.calculate_current_value()
         else:
+            self.scan_type = None
             self.grp_params.setEnabled(False)
             self.btn_ok.setEnabled(False)
             self.lbl_type.setText("Type: -")
@@ -255,11 +262,11 @@ class ScanDialog(QDialog):
 
         picked = self.selected_atoms
         val = 0.0
+        self.scan_type = {2: "Dist", 3: "Angle", 4: "Dihedral"}.get(len(picked))
 
         try:
             conf = mol.GetConformer()
             if len(picked) == 2:
-                self.scan_type = "Dist"
                 p1 = conf.GetAtomPosition(picked[0])
                 p2 = conf.GetAtomPosition(picked[1])
                 val = (
@@ -269,11 +276,9 @@ class ScanDialog(QDialog):
                 # val = p1.Distance(p2) # Usually available
 
             elif len(picked) == 3:
-                self.scan_type = "Angle"
                 val = rdMolTransforms.GetAngleDeg(conf, picked[0], picked[1], picked[2])
 
             elif len(picked) == 4:
-                self.scan_type = "Dihedral"
                 val = rdMolTransforms.GetDihedralDeg(
                     conf, picked[0], picked[1], picked[2], picked[3]
                 )
@@ -290,9 +295,22 @@ class ScanDialog(QDialog):
         # host app (PySide6); RDKit / host-state errors of any kind are shown
         except Exception as e:  # noqa: BLE001
             self.lbl_current.setText("Error calc value")
+            if getattr(self, "btn_ok", None) is not None:
+                self.btn_ok.setEnabled(False)
             logger.warning("ScanDialog Calc Error: %s", e)
 
     def accept_scan(self):
+        if (
+            not self.context
+            or not self.context.current_molecule
+            or not getattr(self, "scan_type", None)
+        ):
+            QMessageBox.warning(
+                self,
+                "Invalid Input",
+                "Select 2, 3, or 4 atoms on a loaded 3D molecule before confirming.",
+            )
+            return
         try:
             start = float(self.edit_start.text())
             end = float(self.edit_end.text())
@@ -329,6 +347,7 @@ class ScanDialog(QDialog):
             except (AttributeError, RuntimeError) as _e:
                 logger.warning("cleanup skipped: %s", _e)
 
+            self._accepted = True
             self.accept()
 
         except (ValueError, TypeError, AttributeError) as exc:
@@ -337,6 +356,9 @@ class ScanDialog(QDialog):
             )
 
     def _cleanup_selection(self):
+        if getattr(self, "_cleaned_up", False):
+            return
+        self._cleaned_up = True
         try:
             if (
                 getattr(self, "sel_timer", None) is not None
@@ -344,15 +366,20 @@ class ScanDialog(QDialog):
             ):
                 self.sel_timer.stop()
             if self.mw and hasattr(self.mw, "edit_3d_manager"):
-                self.mw.edit_3d_manager.toggle_measurement_mode(
-                    self.was_measurement_active
-                )
-                if hasattr(self.mw, "init_manager") and hasattr(
-                    self.mw.init_manager, "measurement_action"
-                ):
-                    self.mw.init_manager.measurement_action.setChecked(
-                        self.was_measurement_active
-                    )
+                e3d = self.mw.edit_3d_manager
+                if getattr(self, "_touched_3d_selection", False):
+                    if hasattr(e3d, "selected_atoms_3d"):
+                        e3d.selected_atoms_3d = set()
+                    if hasattr(e3d, "update_3d_selection_display"):
+                        e3d.update_3d_selection_display()
+                if not getattr(self, "_accepted", False):
+                    e3d.toggle_measurement_mode(self.was_measurement_active)
+                    if hasattr(self.mw, "init_manager") and hasattr(
+                        self.mw.init_manager, "measurement_action"
+                    ):
+                        self.mw.init_manager.measurement_action.setChecked(
+                            self.was_measurement_active
+                        )
         except (AttributeError, RuntimeError) as _e:
             logger.warning("cleanup skipped: %s", _e)
 

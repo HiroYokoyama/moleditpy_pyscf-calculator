@@ -214,6 +214,7 @@ class PySCFDialog(QDialog):
         # True while self.settings holds an opened project's settings that the
         # controls do not show yet; nothing may be written into it until then.
         self.settings_pending = False
+        self._needs_auto_detect = False
         self.struct_source = "Current Editor"
         self.calc_history = []
 
@@ -230,6 +231,9 @@ class PySCFDialog(QDialog):
 
         self.setup_ui()
         self.load_settings()
+        # CalcTab.setup_ui() already schedules initial auto-detect for a fresh
+        # dialog; only subsequent resets / project loads defer to showEvent.
+        self._needs_auto_detect = False
 
     def setup_ui(self):
         main_layout = QVBoxLayout(self)
@@ -315,7 +319,11 @@ class PySCFDialog(QDialog):
             self.vis_tab.on_calculation_finished(result_data)
 
     @Slot(str)
-    def on_error(self, err_msg):
+    def on_error(self, err_msg, worker=None):
+        if getattr(self, "closing", False) is True:
+            return
+        if worker is not None and getattr(worker, "_stop_requested", False) is True:
+            return
         self.log(f"\nERROR: {err_msg}")
         QMessageBox.critical(self, "Error", err_msg)
 
@@ -344,8 +352,10 @@ class PySCFDialog(QDialog):
     def _keep_settings_on_close(self):
         """Keep the controls' values for the next time the dialog is opened.
 
-        Not charge and spin: once stored they stop the next dialog from
-        detecting those of the molecule then in the editor."""
+        Charge and spin are only updated when already stored: introducing them
+        on a fresh dialog would stop the next dialog from detecting those of
+        the molecule then in the editor, while leaving previously stored values
+        untouched would revert user edits on reopen."""
         if (
             getattr(self, "settings_pending", False) is True
             or getattr(self, "calc_tab", None) is None
@@ -353,9 +363,39 @@ class PySCFDialog(QDialog):
             return
         keys = [f[0] for f in _FIELDS if f[0] not in _NOT_IN_DEFAULTS]
         self.settings.update(_read_fields(self.calc_tab, keys))
+        for key in _NOT_IN_DEFAULTS:
+            if key in self.settings:
+                self.settings[key] = _read_fields(self.calc_tab, [key])[key]
         self.settings["auto_method_from"] = self.calc_tab.auto_method_from
         self.settings["out_dir"] = self.calc_tab.out_dir_edit.text()
         self.settings["scan_params"] = getattr(self.calc_tab, "scan_params", None)
+
+    def _close_scan_config_dialog(self):
+        calc_tab = getattr(self, "calc_tab", None)
+        dlg = getattr(calc_tab, "_scan_config_dlg", None)
+        if dlg is not None:
+            with contextlib.suppress(AttributeError, RuntimeError):
+                dlg.close()
+            calc_tab._scan_config_dlg = None
+
+    def _run_deferred_auto_detect(self):
+        if (
+            not getattr(self, "_needs_auto_detect", False)
+            or getattr(self, "settings_pending", False) is True
+            or getattr(self, "closing", False) is True
+        ):
+            return
+        if (
+            self.context is not None
+            and getattr(self.context, "current_molecule", None) is not None
+            and getattr(self, "calc_tab", None) is not None
+        ):
+            self._needs_auto_detect = False
+            self.calc_tab._auto_detect_on_open()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._run_deferred_auto_detect()
 
     def _has_running_worker(self):
         workers = [
@@ -376,6 +416,7 @@ class PySCFDialog(QDialog):
         if not self.closing:
             self._keep_settings_on_close()
         self.closing = True
+        self._close_scan_config_dialog()
 
         # Stop CalcTab Worker
         if getattr(self, "calc_tab", None) is not None:
@@ -406,6 +447,8 @@ class PySCFDialog(QDialog):
     def on_document_reset(self):
         """Callback to reset plugin state when the document is reset (File -> New)."""
         self.settings_pending = False
+        self._needs_auto_detect = True
+        self._close_scan_config_dialog()
         # Abort workers
         if getattr(self, "calc_tab", None) is not None:
             self.calc_tab.stop_calculation()
@@ -557,10 +600,12 @@ class PySCFDialog(QDialog):
         # Clear any visualization state from a previously open project so an
         # open dialog never retains stale results or optimized_xyz when the
         # newly loaded project has no calculation history.
+        self._close_scan_config_dialog()
         self._clear_vis_tab_state()
         self.apply_defaults()
 
         s = self.settings
+        self._needs_auto_detect = "charge" not in s and "spin" not in s
         if getattr(self, "calc_tab", None) is not None:
             bad = _write_fields(self.calc_tab, s)
             self.calc_tab.auto_method_from = s.get("auto_method_from")
@@ -584,7 +629,7 @@ class PySCFDialog(QDialog):
                     getattr(mw, "init_manager", None), "current_file_path", None
                 )
                 if current_path:
-                    project_dir = os.path.dirname(current_path)
+                    project_dir = os.path.dirname(os.path.abspath(current_path))
             except (AttributeError, RuntimeError) as _e:
                 logger.warning("load_settings project_dir silenced: %s", _e)
 
@@ -618,8 +663,12 @@ class PySCFDialog(QDialog):
     def _auto_load(self, path):
         """Load the opened project's latest result, once the result load or
         cube generation of the previous project has exited."""
-        if self.closing or self.calc_history[-1:] != [path]:
-            return  # closed, or another project was opened meanwhile
+        if (
+            self.closing
+            or self.calc_history[-1:] != [path]
+            or getattr(getattr(self, "calc_tab", None), "worker", None) is not None
+        ):
+            return  # closed, another project opened, or a calculation is running
         if self.vis_tab.load_worker is not None or self.vis_tab.prop_worker is not None:
             QTimer.singleShot(200, lambda: self._auto_load(path))
             return
@@ -654,7 +703,7 @@ class PySCFDialog(QDialog):
                         getattr(mw, "init_manager", None), "current_file_path", None
                     )
                     if current_path:
-                        project_dir = os.path.dirname(current_path)
+                        project_dir = os.path.dirname(os.path.abspath(current_path))
                         relative_history = []
                         for h_path in self.calc_history:
                             try:

@@ -374,6 +374,7 @@ class TestCalculateCurrentValue(unittest.TestCase):
 
     def test_exception_sets_error_label(self):
         dlg = self._make_dialog()
+        dlg.btn_ok = MagicMock()
         mol = MagicMock()
         conf = MagicMock()
         conf.GetAtomPosition.side_effect = RuntimeError("boom")
@@ -385,7 +386,9 @@ class TestCalculateCurrentValue(unittest.TestCase):
 
         dlg.calculate_current_value()
 
+        self.assertEqual(dlg.scan_type, "Dist")
         dlg.lbl_current.setText.assert_called_with("Error calc value")
+        dlg.btn_ok.setEnabled.assert_called_with(False)
 
 
 class TestAcceptScanStepsValidation(unittest.TestCase):
@@ -441,7 +444,19 @@ class TestAcceptScanStepsValidation(unittest.TestCase):
 
         mw.edit_3d_manager.toggle_measurement_mode.assert_called_once_with(False)
         mw.init_manager.measurement_action.setChecked.assert_called_with(False)
+        self.assertTrue(dlg._accepted)
         mock_accept.assert_called_once()
+
+    def test_accept_scan_warns_when_missing_molecule_or_scan_type(self):
+        for mol, stype in ((None, "Dist"), (MagicMock(), None)):
+            with self.subTest(mol=mol, stype=stype):
+                dlg = self._make_dialog()
+                dlg.context.current_molecule = mol
+                dlg.scan_type = stype
+                with patch.object(scan_mod.QMessageBox, "warning") as mock_warn:
+                    dlg.accept_scan()
+                mock_warn.assert_called_once()
+                dlg.scan_configured.emit.assert_not_called()
 
 
 class TestCloseEvent(unittest.TestCase):
@@ -486,6 +501,22 @@ class TestCloseEvent(unittest.TestCase):
         mw.edit_3d_manager.toggle_measurement_mode.side_effect = RuntimeError("boom")
         dlg.mw = mw
         dlg.closeEvent(MagicMock())  # must not raise
+
+    def test_cleanup_after_accept_keeps_measurement_mode_off_and_clears_3d_selection(self):
+        dlg = self._make_dialog()
+        dlg.was_measurement_active = True
+        dlg._accepted = True
+        dlg._touched_3d_selection = True
+        mw = MagicMock()
+        mw.edit_3d_manager.selected_atoms_3d = {0, 1}
+        dlg.mw = mw
+
+        dlg._cleanup_selection()
+        dlg._cleanup_selection()  # idempotent
+
+        mw.edit_3d_manager.toggle_measurement_mode.assert_not_called()
+        self.assertEqual(mw.edit_3d_manager.selected_atoms_3d, set())
+        mw.edit_3d_manager.update_3d_selection_display.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -1,5 +1,4 @@
 
-from ._qt_callbacks import connect_queued, guard_quit
 import contextlib
 import logging
 import math
@@ -26,11 +25,66 @@ from PySide6.QtWidgets import (
 )
 from rdkit import Chem
 
+from ._qt_callbacks import connect_queued, guard_quit
+
 _TM_ATOMIC_NUMS = (
     frozenset(range(21, 31)) | frozenset(range(39, 49)) | frozenset(range(72, 81))
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _valid_charge_mult(cm):
+    return (
+        isinstance(cm, tuple)
+        and len(cm) == 2
+        and isinstance(cm[0], int)
+        and not isinstance(cm[0], bool)
+        and isinstance(cm[1], int)
+        and not isinstance(cm[1], bool)
+        and cm[1] >= 1
+    )
+
+
+def _context_charge_mult(context):
+    if context is None:
+        return None
+    get_cm = getattr(context, "get_charge_and_multiplicity", None)
+    if not callable(get_cm):
+        return None
+    try:
+        cm = get_cm()
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return None
+    return cm if _valid_charge_mult(cm) else None
+
+
+def _mol_has_prop(mol, name):
+    has_prop = getattr(mol, "HasProp", None)
+    if not callable(has_prop):
+        return False
+    try:
+        return has_prop(name) is True
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def _mol_xyz_charge(mol):
+    if not _mol_has_prop(mol, "_xyz_charge"):
+        return None
+    for getter in ("GetIntProp", "GetProp"):
+        fn = getattr(mol, getter, None)
+        if not callable(fn):
+            continue
+        try:
+            val = fn("_xyz_charge")
+            if isinstance(val, int) and not isinstance(val, bool):
+                return val
+            if isinstance(val, str):
+                return int(val.strip())
+        except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+            continue
+    return None
 
 # Local Imports
 try:
@@ -462,7 +516,9 @@ class CalcTab(QWidget):
         """The Auto Detect that runs by itself. A UKS/UHF the user chose (or
         saved as default) is meant, e.g. for broken symmetry; only one that
         Auto Detect itself set for an odd electron count is taken back."""
-        if self.context.current_molecule:  # it may be gone since the opening
+        if self._is_closing():
+            return
+        if self.context and self.context.current_molecule:  # it may be gone since the opening
             self.auto_detect_charge_spin(keep_method=self.auto_method_from is None)
 
     def auto_detect_charge_spin(self, *_args, keep_method=False):
@@ -473,6 +529,7 @@ class CalcTab(QWidget):
         try:
             mol = self.context.current_molecule
             total_electrons = 0
+            total_radicals = 0
             has_transition_metal = False
 
             for atom in mol.GetAtoms():
@@ -480,14 +537,38 @@ class CalcTab(QWidget):
                 total_electrons += an
                 if an in _TM_ATOMIC_NUMS:
                     has_transition_metal = True
+                get_rad = getattr(atom, "GetNumRadicalElectrons", None)
+                if callable(get_rad):
+                    rad = get_rad()
+                    if isinstance(rad, int) and not isinstance(rad, bool) and rad > 0:
+                        total_radicals += rad
 
-            charge = Chem.GetFormalCharge(mol)
-            net_electrons = total_electrons - charge
-
-            if net_electrons % 2 == 0:
-                suggested_spin = 1
+            cm = _context_charge_mult(self.context)
+            if cm is not None:
+                charge, suggested_spin = cm
+                net_electrons = total_electrons - charge
             else:
-                suggested_spin = 2
+                xyz_charge = _mol_xyz_charge(mol)
+                formal_charge = Chem.GetFormalCharge(mol)
+                if xyz_charge is not None and (
+                    not isinstance(formal_charge, int)
+                    or isinstance(formal_charge, bool)
+                    or formal_charge == 0
+                ):
+                    charge = xyz_charge
+                else:
+                    charge = formal_charge
+                net_electrons = total_electrons - charge
+                if (
+                    total_radicals > 0
+                    and total_radicals <= net_electrons
+                    and (total_radicals % 2) == (net_electrons % 2)
+                ):
+                    suggested_spin = total_radicals + 1
+                elif net_electrons % 2 == 0:
+                    suggested_spin = 1
+                else:
+                    suggested_spin = 2
 
             idx_c = self.charge_input.findText(str(charge))
             if idx_c >= 0:
@@ -497,11 +578,16 @@ class CalcTab(QWidget):
                 self.charge_input.setCurrentText(str(charge))
 
             target_str = str(suggested_spin)
+            matched_spin = False
             for i in range(self.spin_input.count()):
                 text = self.spin_input.itemText(i)
-                if text.startswith(target_str + " "):
+                if text == target_str or text.startswith(target_str + " "):
                     self.spin_input.setCurrentIndex(i)
+                    matched_spin = True
                     break
+            if not matched_spin:
+                self.spin_input.addItem(target_str)
+                self.spin_input.setCurrentText(target_str)
 
             current_method = self.method_combo.currentText()
             new_method = current_method
@@ -521,7 +607,7 @@ class CalcTab(QWidget):
 
             if new_method != current_method:
                 self.method_combo.setCurrentText(new_method)
-                self.auto_method_from = current_method if suggested_spin == 2 else None
+                self.auto_method_from = current_method if suggested_spin > 1 else None
                 self.log(f"Auto-Detect: Switched method to {new_method} based on spin.")
 
             if has_transition_metal:
@@ -539,11 +625,16 @@ class CalcTab(QWidget):
                 )
 
         except Exception as e:  # noqa: BLE001 -- Qt slot: an escaping exception aborts the host app (PySide6)
-            QMessageBox.warning(self, "Error", f"Auto-detection failed: {e}")
+            if not self._is_closing():
+                QMessageBox.warning(self, "Error", f"Auto-detection failed: {e}")
 
     def validate_spin_settings(self):
         try:
             if not self.context or not self.context.current_molecule:
+                self.spin_input.setStyleSheet("")
+                self.spin_input.setToolTip("")
+                self.charge_input.setStyleSheet("")
+                self.charge_input.setToolTip("")
                 return
 
             mol = self.context.current_molecule
@@ -617,9 +708,18 @@ class CalcTab(QWidget):
         params = self.scan_params
         if not params:
             return
+        atoms = params.get("atoms", [])
         # Settings of old versions have no signature to compare.
-        if not scan_signature_matches(params, mol) or any(
-            atom >= mol.GetNumAtoms() for atom in params.get("atoms", [])
+        if (
+            not scan_signature_matches(params, mol)
+            or not isinstance(atoms, (list, tuple))
+            or any(
+                not isinstance(atom, int)
+                or isinstance(atom, bool)
+                or atom < 0
+                or atom >= mol.GetNumAtoms()
+                for atom in atoms
+            )
         ):
             self.scan_params = None
             self.log("The molecule has changed; reconfigure the scan atom selection.")
@@ -641,6 +741,22 @@ class CalcTab(QWidget):
         except (TypeError, ValueError, RuntimeError):  # RuntimeError: widget deleted
             return 1
 
+    def _pause_scan_animation(self, vis):
+        scan_dlg = getattr(vis, "scan_dlg", None) if vis is not None else None
+        if scan_dlg is None:
+            return
+        try:
+            if getattr(scan_dlg, "is_playing", False) is True:
+                toggle = getattr(scan_dlg, "toggle_play", None)
+                if callable(toggle):
+                    toggle()
+                else:
+                    timer = getattr(scan_dlg, "timer", None)
+                    if timer is not None:
+                        timer.stop()
+        except (AttributeError, RuntimeError) as _e:
+            logger.warning("pause scan animation silenced: %s", _e)
+
     def run_calculation(self):
         if getattr(self, "worker", None) is not None:
             self.log("Please wait for the previous worker to exit.")
@@ -659,6 +775,8 @@ class CalcTab(QWidget):
 
         if not self._conv_tol_is_valid():
             return
+
+        self._pause_scan_animation(vis)
 
         raw_out_dir = self.out_dir_edit.text().strip()
         final_out_dir = raw_out_dir
@@ -685,8 +803,13 @@ class CalcTab(QWidget):
                     self,
                     "Unsaved Project",
                     msg,
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes
+                    | QMessageBox.StandardButton.No
+                    | QMessageBox.StandardButton.Cancel,
                 )
+
+                if reply == QMessageBox.StandardButton.Cancel:
+                    return
 
                 if reply == QMessageBox.StandardButton.Yes:
                     if hasattr(mw, "io_manager") and hasattr(
@@ -696,9 +819,11 @@ class CalcTab(QWidget):
                     current_path = getattr(
                         getattr(mw, "init_manager", None), "current_file_path", None
                     )
+                    if not current_path:
+                        return
 
             if current_path:
-                base_dir = os.path.dirname(current_path)
+                base_dir = os.path.dirname(os.path.abspath(current_path))
                 final_out_dir = os.path.join(base_dir, raw_out_dir)
             else:
                 final_out_dir = os.path.join(os.path.expanduser("~"), raw_out_dir)
@@ -760,9 +885,18 @@ class CalcTab(QWidget):
 
         # The frequency viewer may show another geometry (selected mode, animation
         # frame); closing it shows the one that is submitted.
+        self._pause_scan_animation(vis)
         closed_freq_viewer = vis is not None and getattr(vis, "freq_vis", None) is not None
         if closed_freq_viewer:
             vis.close_freq_window()
+
+        if not self.context or not self.context.current_molecule:
+            msg = (
+                "Error: No molecule loaded. Please load a molecule in the main window."
+            )
+            self.log(msg)
+            QMessageBox.warning(self, "No Molecule", "Please load a molecule first.")
+            return
 
         # Before any button is disabled: a molecule without 3D coordinates
         # used to raise later and leave Run disabled for good.
@@ -788,6 +922,16 @@ class CalcTab(QWidget):
         self.progress_bar.show()
         self.log_text.clear()
         self.log("Starting PySCF Calculation...\n---------------------------------")
+        if config["isotope_masses"]:
+            self.log(
+                "Isotope masses: "
+                + ", ".join(
+                    f"atom {int(i) + 1}: {m:.4f} amu"
+                    for i, m in sorted(
+                        config["isotope_masses"].items(), key=lambda kv: int(kv[0])
+                    )
+                )
+            )
         if closed_freq_viewer:
             self.log("Closed the frequency viewer so the job uses the editor's structure.")
 
@@ -822,20 +966,49 @@ class CalcTab(QWidget):
 
     def _confirm_charge(self, mol):
         """False when the user declines to run with a charge that differs from
-        the structure's formal charges (e.g. the molecule was edited after
-        the dialog set its charge)."""
+        the structure's recorded or formal charges (e.g. the molecule was edited
+        after the dialog set its charge)."""
         try:
-            formal = Chem.GetFormalCharge(mol)
             charge = int(self.charge_input.currentText())
         except (AttributeError, RuntimeError, TypeError, ValueError):
             return True
-        if not isinstance(formal, int) or formal == charge:
+
+        expected = None
+        from_formal = False
+        cm = _context_charge_mult(self.context)
+        if cm is not None:
+            expected = cm[0]
+        else:
+            xyz_charge = _mol_xyz_charge(mol)
+            if xyz_charge is not None:
+                expected = xyz_charge
+            elif _mol_has_prop(mol, "_xyz_skip_checks") or (
+                getattr(self.context, "is_xyz_derived", False) is True
+            ):
+                return True
+            else:
+                try:
+                    formal = Chem.GetFormalCharge(mol)
+                except (AttributeError, RuntimeError, TypeError, ValueError):
+                    return True
+                if isinstance(formal, int) and not isinstance(formal, bool):
+                    expected = formal
+                    from_formal = True
+
+        if expected is None or expected == charge:
             return True
+
+        if from_formal:
+            detail = f"the formal charges in the structure add up to {expected:+d}"
+            log_label = "formal charge"
+        else:
+            detail = f"the molecule's recorded charge is {expected:+d}"
+            log_label = "recorded charge"
+
         reply = QMessageBox.question(
             self,
             "Check Charge",
-            f"Charge is set to {charge:+d}, but the formal charges in the "
-            f"structure add up to {formal:+d}.\n\n"
+            f"Charge is set to {charge:+d}, but {detail}.\n\n"
             f"Run with Charge = {charge:+d}?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
@@ -843,7 +1016,7 @@ class CalcTab(QWidget):
             return True
         self.log(
             f"Not started: charge {charge:+d} differs from the structure's "
-            f"formal charge {formal:+d}. Use Auto Detect or set the charge."
+            f"{log_label} {expected:+d}. Use Auto Detect or set the charge."
         )
         return False
 
@@ -880,21 +1053,21 @@ class CalcTab(QWidget):
         except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
             logger.warning("isotope labels ignored: %s", exc)
             return {}
-        if masses:
-            self.log(
-                "Isotope masses: "
-                + ", ".join(f"atom {i + 1}: {m:.4f} amu" for i, m in sorted(masses.items()))
-            )
         return {str(i): float(m) for i, m in masses.items()}
 
     def stop_calculation(self):
-        if getattr(self, "worker", None) is None or not self.worker.isRunning():
+        if getattr(self, "worker", None) is None:
+            return
+
+        already_stopped = getattr(self.worker, "_stop_requested", False) is True
+        # 1. Always set cooperative flag (even if the thread just exited) so
+        #    any already-queued signals are ignored.
+        self.worker._stop_requested = True
+
+        if not self.worker.isRunning() or already_stopped:
             return
 
         self.log("\nStopping calculation...")
-
-        # 1. Set cooperative flag so the worker can exit cleanly between steps.
-        self.worker._stop_requested = True
 
         # 2. Invalidate the StreamToSignal so any in-flight log emissions
         #    do not crash after we disconnect signals below.
@@ -946,8 +1119,13 @@ class CalcTab(QWidget):
         cursor.movePosition(cursor.MoveOperation.End)
         self.log_text.setTextCursor(cursor)
 
+    def _is_closing(self):
+        return getattr(getattr(self, "parent_dialog", None), "closing", False) is True
+
     @Slot(str)
     def log_append(self, text):
+        if self._stop_was_requested() or self._is_closing():
+            return
         cursor = self.log_text.textCursor()
         cursor.movePosition(cursor.MoveOperation.End)
         cursor.insertText(text)
@@ -959,7 +1137,12 @@ class CalcTab(QWidget):
 
     @Slot()
     def on_finished(self):
-        if self._stop_was_requested():
+        if (
+            self._stop_was_requested()
+            or self._is_closing()
+            or getattr(getattr(self, "parent_dialog", None), "settings_pending", False)
+            is True
+        ):
             return
         self.parent_dialog.update_internal_state()
 
@@ -979,7 +1162,7 @@ class CalcTab(QWidget):
 
     @Slot(str)
     def on_error(self, err_msg):
-        if self._stop_was_requested():
+        if self._stop_was_requested() or self._is_closing():
             return
         self.log(f"\nERROR: {err_msg}")
         QMessageBox.critical(self, "Calculation Error", err_msg)
@@ -990,4 +1173,9 @@ class CalcTab(QWidget):
             return  # Only QThread.finished releases the worker.
         self.run_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
-        self.progress_bar.hide()
+        vis = getattr(getattr(self, "parent_dialog", None), "vis_tab", None)
+        if (
+            getattr(vis, "load_worker", None) is None
+            and getattr(vis, "prop_worker", None) is None
+        ):
+            self.progress_bar.hide()

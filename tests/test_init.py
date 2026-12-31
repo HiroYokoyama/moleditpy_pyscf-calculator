@@ -139,6 +139,50 @@ class TestInitModule(unittest.TestCase):
 
         dialog_mock.on_document_reset.assert_called_once()
 
+    def test_settings_store_is_dict_and_reports_visible(self):
+        init_mod.initialize(self.context)
+        self.assertIsInstance(init_mod.PLUGIN_SETTINGS, dict)
+        self.assertTrue(init_mod.PLUGIN_SETTINGS.isVisible())
+
+    def test_initialize_wraps_plain_dict_from_existing_window(self):
+        plain = {"method": "UHF"}
+        dlg = MagicMock()
+        dlg.settings = plain
+        dlg.calc_tab.settings = plain
+        self.context.get_window.side_effect = lambda key: plain if key == "settings" else dlg
+
+        init_mod.initialize(self.context)
+
+        self.assertIsInstance(init_mod.PLUGIN_SETTINGS, dict)
+        self.assertTrue(init_mod.PLUGIN_SETTINGS.isVisible())
+        self.assertEqual(init_mod.PLUGIN_SETTINGS["method"], "UHF")
+        self.assertIs(dlg.settings, init_mod.PLUGIN_SETTINGS)
+        self.assertIs(dlg.calc_tab.settings, init_mod.PLUGIN_SETTINGS)
+
+    def test_document_reset_ignores_deleted_dialog_runtime_error(self):
+        init_mod.initialize(self.context)
+        reset_handler = self.context.register_document_reset_handler.call_args[0][0]
+        dialog_mock = MagicMock()
+        dialog_mock.on_document_reset.side_effect = RuntimeError("C++ object deleted")
+        self.context.get_window.return_value = dialog_mock
+
+        reset_handler()  # must not raise
+
+    def test_show_dialog_triggers_deferred_auto_detect_when_reshowing_hidden(self):
+        init_mod.initialize(self.context)
+        _, show_dialog = self.context.add_menu_action.call_args[0]
+
+        hidden_dlg = MagicMock()
+        hidden_dlg.closing = False
+        hidden_dlg.isVisible.return_value = False
+        self.context.get_window.return_value = hidden_dlg
+
+        show_dialog()
+
+        hidden_dlg.show.assert_called_once()
+        hidden_dlg.apply_pending_settings.assert_called_once()
+        hidden_dlg._run_deferred_auto_detect.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
