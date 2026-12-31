@@ -44,7 +44,7 @@ Master quantum chemistry calculations in MoleditPy with step-by-step interactive
 ### Visualization & Analysis
 - **Interactive Orbital Energy Diagram**:
   - Automatically displays HOMO/LUMO energies and gaps.
-  - **Interactive Loading**: Click on any orbital line (e.g., HOMO) to automatically load and visualize its Electron Density (Cube file).
+  - **Interactive Loading**: Click on any orbital line (e.g., HOMO) to automatically load and visualize its Molecular Orbital isosurface (Cube file).
   - **On-Demand Generation**: If a cube file is missing, clicking the orbital prompts you to generate it instantly without re-running the full job.
   - **Navigation**:
     - **Zoom**: Drag up/down to zoom in/out of energy levels.
@@ -56,7 +56,7 @@ Master quantum chemistry calculations in MoleditPy with step-by-step interactive
 - **Property Analysis**:
   - Generate standard .cube files for Molecular Orbitals (MOs).
   - Compute and visualize Electron Density, Spin Density, and Electrostatic Potential (ESP).
-  - Handles Open-Shell (UHF) density correctly.
+  - Handles Open-Shell (UHF/UKS, ROHF/ROKS) densities and spin density correctly.
 - **Thermodynamic Properties**: Calculate and view Enthalpy, Entropy, Gibbs Free Energy, and ZPE in a structured table format.
 - **SCF Properties**: Dipole moment and Mulliken charges after every calculation (log and `properties.json`).
 - **TDDFT**: Excitation energies, wavelengths and oscillator strengths in a table (TDHF for Hartree-Fock references).
@@ -101,20 +101,24 @@ pip install pyscf-dispersion pyberny   # optional
 
 ## Usage
 
-1. **Setup Tab**: Load your molecule (XYZ format), select method/basis, and configure resources (Threads/Memory).
+1. **Calculation Tab**: Draw or load your molecule in MoleditPy, select method/basis (or click Auto Detect), and configure resources (Threads/Memory).
 2. **Run**: Click "Run Calculation". The interface will switch to the Visualization tab upon completion.
 3. **Visualize**:
-   - Use the **Orbital Diagram** to inspect electronic structure.
-   - Select specific orbitals (e.g., HOMO, LUMO) to generate Cube files.
-   - Click "Show Properties" for thermodynamic data (after Frequency jobs).
+   - Use the **Show Orbital Energy Diagram** button to inspect electronic structure.
+   - Select specific orbitals (e.g., HOMO, LUMO, SOMO) to generate Cube files.
+   - Click **Show Thermodynamic Properties** for thermodynamic data (after Frequency jobs).
 
 ## Testing
 
-Two suites:
+Three suites:
 
 - `tests/` -- fast headless tests with PySCF, Qt and RDKit mocked (runs anywhere):
   ```bash
   python -m pytest tests/
+  ```
+- `tests_ui/` -- real offscreen PySide6 lifecycle, cancellation, and display regression tests (no PySCF required):
+  ```bash
+  QT_QPA_PLATFORM=offscreen python -m pytest tests_ui/
   ```
 - `tests_real/` -- the plugin driven against **real PySCF** (plus geomeTRIC, RDKit and
   offscreen PySide6), each result checked against an independent PySCF reference: every
