@@ -91,8 +91,8 @@ pip install pyscf-dispersion pyberny   # optional
 > Do not install `pyscf-dispersion` on Apple Silicon Macs: it has no arm64 wheel, and the
 > version pip falls back to (1.0.0) makes `import pyscf` fail. The D3/D4 options then report
 > that the package is missing; everything else works.
-> [!WARNING]
-> PySCF installation may fail on Windows, so it may only work on MacOS or Linux.
+>
+> PySCF installation is not supported natively on Windows; use macOS, Linux, or WSL.
 
 ### Setup
 1. **Download**: Download the plugin from the [Plugin Explorer](https://hiroyokoyama.github.io/moleditpy-plugins/explorer/?n=PySCF+Calculator).
