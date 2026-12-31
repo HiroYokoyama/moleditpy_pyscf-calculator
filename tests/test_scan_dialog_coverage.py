@@ -449,7 +449,7 @@ class TestAcceptScanStepsValidation(unittest.TestCase):
 
     def test_accept_scan_warns_when_missing_molecule_or_scan_type(self):
         for mol, stype in ((None, "Dist"), (MagicMock(), None)):
-            with self.subTest(mol=mol, stype=stype):
+            with self.subTest(has_mol=mol is not None, stype=stype):
                 dlg = self._make_dialog()
                 dlg.context.current_molecule = mol
                 dlg.scan_type = stype
