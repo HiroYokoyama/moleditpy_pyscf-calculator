@@ -781,5 +781,104 @@ class TestPaintEvent(unittest.TestCase):
         self.assertEqual(labels.get(2), "SOMO-1")
 
 
+class TestEnergyDiagHardening(unittest.TestCase):
+    def test_hit_test_picks_closest_y_in_both_hover_and_click(self):
+        d = _make_dialog(RHF_DATA)
+        # Two overlapping rects: second is centered closer to y=18
+        r_far = _FakeQRect(0, 0, 100, 20)  # center y=10
+        r_near = _FakeQRect(0, 10, 100, 20)  # center y=20
+        d.hit_zones = [(r_far, 1, "HOMO-1", ""), (r_near, 2, "HOMO", "")]
+        d.dragging = False
+        ev = _MouseEvent(50, 18, button=1)
+        with patch.object(ed_mod.QToolTip, "showText") as show_m:
+            d.mouseMoveEvent(ev)
+        self.assertIn("Index: 3\nHOMO", show_m.call_args[0][1])
+        with patch.object(d, "try_load_cube") as tlc:
+            d.mousePressEvent(ev)
+        tlc.assert_called_once_with(2, "HOMO", "")
+
+    def test_drag_zoom_clamps_span(self):
+        d = _make_dialog(RHF_DATA)
+        d.dragging = True
+        d.current_min, d.current_max = -0.5, 0.5
+        d.last_mouse_y = 0.0
+        # Huge zoom out repeatedly -> clamped to 1e6
+        for _ in range(12):
+            d.last_mouse_y = 0.0
+            d.mouseMoveEvent(_MouseEvent(10, 1000.0))
+        self.assertLessEqual(d.current_max - d.current_min, 1e6 + 1e-9)
+        # Huge zoom in repeatedly -> clamped to 1e-6
+        for _ in range(25):
+            d.last_mouse_y = 1000.0
+            d.mouseMoveEvent(_MouseEvent(10, 0.0))
+        self.assertGreaterEqual(d.current_max - d.current_min, 1e-6 - 1e-12)
+
+    def test_nonfinite_energies_filtered_and_paint_safe(self):
+        bad = {
+            "type": "RHF",
+            "energies": [float("nan"), -5.0, float("inf"), 2.0],
+            "occupations": [2.0, 2.0, 0.0, 0.0],
+        }
+        d = _make_dialog(bad)
+        self.assertEqual(d.homo_energy, -5.0)
+        self.assertEqual(d.lumo_energy, 2.0)
+        d.unit_combo = types.SimpleNamespace(currentText=lambda: "eV")
+        d.current_min, d.current_max = float("-inf"), float("inf")
+        _install_stubs()
+        d.paintEvent(MagicMock())  # must not raise OverflowError/ValueError
+
+    def test_uks_and_rohf_types_recognized(self):
+        uks = {
+            "type": "UKS",
+            "energies": [[-1.0, 0.5], [-0.9, 0.6]],
+            "occupations": [[1.0, 0.0], [1.0, 0.0]],
+        }
+        d_uks = _make_dialog(uks)
+        self.assertTrue(d_uks.is_uhf)
+
+        rohf = {
+            "type": "ROHF",
+            "energies": [-1.0, -0.5, 0.5],
+            "occupations": [2.0, 1.0, 0.0],
+            "energies_ab": [[-1.1, -0.6, 0.4], [-0.9, 0.2, 0.6]],
+        }
+        d_rohf = _make_dialog(rohf)
+        self.assertTrue(d_rohf.roks_split)
+        self.assertTrue(d_rohf.is_uhf)
+
+    def test_occupation_threshold_0_1_consistent(self):
+        data = {
+            "type": "RHF",
+            "energies": [-2.0, -1.0, 0.5, 1.0],
+            "occupations": [2.0, 2.0, 0.05, 0.0],
+        }
+        d = _make_dialog(data)
+        self.assertEqual(d.homo_energy, -1.0)
+        self.assertEqual(d.lumo_energy, 0.5)
+
+    def test_wheel_event_uses_margin_bottom_80(self):
+        d = _make_dialog(RHF_DATA)
+        d.current_min, d.current_max = 0.0, 4.8  # draw_h = 600 - 40 - 80 = 480
+        ev = _WheelEvent(pixel_y=10, pixel_null=False)
+        d.wheelEvent(ev)
+        self.assertAlmostEqual(d.current_min, 0.1, places=6)
+
+    def test_try_load_cube_resets_status_when_generation_rejected(self):
+        parent = MagicMock()
+        parent.generate_specific_orbital.return_value = False
+        d = _make_dialog(RHF_DATA, result_dir="C:/fake_dir", parent_obj=parent)
+        d.status_label = MagicMock()
+        with (
+            patch.object(ed_mod.glob, "glob", return_value=[]),
+            patch.object(
+                ed_mod.QMessageBox,
+                "question",
+                return_value=ed_mod.QMessageBox.StandardButton.Yes,
+            ),
+        ):
+            d.try_load_cube(2, "HOMO-1")
+        d.status_label.setText.assert_called_with("Ready")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -59,6 +59,7 @@ def _install_minimal_stubs():
     qt_widgets = types.ModuleType("PySide6.QtWidgets")
     qt_widgets.QWidget = _QWidget
     for name in [
+        "QAbstractItemView",
         "QVBoxLayout",
         "QHBoxLayout",
         "QLabel",
@@ -267,6 +268,9 @@ class _FakeTableWidget:
     def setColumnCount(self, n):
         self._col_count = n
 
+    def setEditTriggers(self, triggers):
+        self._edit_triggers = triggers
+
     def setHorizontalHeaderLabels(self, labels):
         self._headers = list(labels)
 
@@ -297,6 +301,11 @@ class _FakeTableWidget:
 class _FakeQHeaderView:
     class ResizeMode:
         Stretch = 1
+
+
+class _FakeQAbstractItemView:
+    class EditTrigger:
+        NoEditTriggers = 0
 
 
 class _FakeLayout:
@@ -356,6 +365,7 @@ def _rebind_qt_names():
     _vis_tab_mod.QTableWidget = _FakeTableWidget
     _vis_tab_mod.QTableWidgetItem = _FakeTableItem
     _vis_tab_mod.QHeaderView = _FakeQHeaderView
+    _vis_tab_mod.QAbstractItemView = _FakeQAbstractItemView
     _vis_tab_mod.QDockWidget = MagicMock()
     _vis_tab_mod.QVBoxLayout = _FakeLayout
     _vis_tab_mod.QHBoxLayout = _FakeLayout
@@ -1001,9 +1011,15 @@ class TestClear3dActors(unittest.TestCase):
         vt.context.get_main_window.return_value = mw
         vt.parent_dialog.closing = False
         vt.clear_3d_actors()
-        mw.view_3d_manager.plotter.remove_actor.assert_any_call("pyscf_iso_p")
-        mw.view_3d_manager.plotter.remove_actor.assert_any_call("pyscf_iso_n")
-        mw.view_3d_manager.plotter.remove_actor.assert_any_call("pyscf_mapped")
+        mw.view_3d_manager.plotter.remove_actor.assert_any_call(
+            "pyscf_iso_p", render=False
+        )
+        mw.view_3d_manager.plotter.remove_actor.assert_any_call(
+            "pyscf_iso_n", render=False
+        )
+        mw.view_3d_manager.plotter.remove_actor.assert_any_call(
+            "pyscf_mapped", render=False
+        )
         vt.visualizer.clear_actors.assert_called_once()
         mw.view_3d_manager.plotter.render.assert_called_once()
 
@@ -1314,7 +1330,10 @@ class TestOnCalculationFinished(unittest.TestCase):
                 {"out_dir": "/d/out", "optimized_xyz": "3\n\nC 0 0 0\n"}
             )
         mock_load.assert_called_once_with(
-            "/d/out", update_structure=True, is_opt_job=True
+            "/d/out",
+            update_structure=True,
+            is_opt_job=True,
+            allow_while_calculating=True,
         )
         # the display follows the load (a scan folder must not show here)
         vt.result_path_display.setText.assert_not_called()
@@ -1324,7 +1343,10 @@ class TestOnCalculationFinished(unittest.TestCase):
         with patch.object(vt, "load_result_folder") as mock_load:
             vt.on_calculation_finished({"out_dir": "/d/out"})
         mock_load.assert_called_once_with(
-            "/d/out", update_structure=False, is_opt_job=False
+            "/d/out",
+            update_structure=False,
+            is_opt_job=False,
+            allow_while_calculating=True,
         )
 
 
@@ -1667,6 +1689,281 @@ class TestFinalizeLoad(unittest.TestCase):
         with patch.object(vt, "disable_existing_analysis_items") as mock_dis:
             vt.finalize_load({}, cubes=["/d/esp.cube"])
         mock_dis.assert_called_once_with(["/d/esp.cube"])
+
+
+class TestVisTabHardening(unittest.TestCase):
+    def test_manual_non_opt_problem_keeps_editor_geometry(self):
+        vt = _make_vis_tab()
+        vt.loading_update_struct = True
+        vt._pending_is_opt = False
+        vt.parent_dialog.struct_source = "Current Editor"
+        with (
+            patch.object(_vis_tab_mod, "QTimer", _FakeQTimerImmediate),
+            patch.object(vt, "finalize_load"),
+            patch.object(vt, "clear_3d_actors"),
+            patch.object(vt, "update_geometry") as mock_upd,
+            patch.object(_vis_tab_mod.os.path, "exists", return_value=False),
+        ):
+            vt.on_load_finished(
+                {
+                    "out_dir": "/tmp/sp_failed",
+                    "loaded_xyz": "1\n\nH 0 0 0\n",
+                    "job_status": {"status": "failed"},
+                }
+            )
+        mock_upd.assert_not_called()
+        self.assertIn("FAILED", vt._geom_source)
+
+    def test_manual_non_opt_logs_structure_loaded_and_updates_source(self):
+        vt = _make_vis_tab()
+        vt.loading_update_struct = True
+        vt._pending_is_opt = False
+        vt.parent_dialog.struct_source = "Current Editor"
+        with (
+            patch.object(_vis_tab_mod, "QTimer", _FakeQTimerImmediate),
+            patch.object(vt, "finalize_load"),
+            patch.object(vt, "clear_3d_actors"),
+            patch.object(vt, "update_geometry") as mock_upd,
+            patch.object(_vis_tab_mod.os.path, "exists", return_value=False),
+        ):
+            vt.on_load_finished(
+                {
+                    "out_dir": "/tmp/sp_ok",
+                    "loaded_xyz": "1\n\nH 0 0 0\n",
+                }
+            )
+        mock_upd.assert_called_once_with("1\n\nH 0 0 0\n")
+        self.assertTrue(vt._geom_source.startswith("loaded from "))
+        vt.log.assert_any_call("Structure loaded automatically.")
+
+    def test_mulliken_and_dipole_nonfinite_do_not_abort_load(self):
+        vt = _make_vis_tab()
+        with (
+            patch.object(_vis_tab_mod, "QTimer", _FakeQTimerNoOp),
+            patch.object(vt, "finalize_load") as mock_final,
+            patch.object(vt, "clear_3d_actors"),
+            patch.object(_vis_tab_mod.os.path, "exists", return_value=False),
+        ):
+            vt.on_load_finished(
+                {
+                    "dipole_total_debye": float("nan"),
+                    "mulliken_charges": [None, float("nan"), 0.123],
+                    "atom_symbols": ["O", "H", "H"],
+                }
+            )
+        mock_final.assert_called_once()
+        logged = " ".join(str(c) for c in vt.log.call_args_list)
+        self.assertIn("n/a", logged)
+        self.assertIn("+0.123", logged)
+
+    def test_load_result_folder_guards_running_calc_worker(self):
+        vt = _make_vis_tab()
+        calc_worker = MagicMock()
+        calc_worker.isRunning.return_value = True
+        vt.parent_dialog.calc_tab = MagicMock(worker=calc_worker)
+        _vis_tab_mod.QMessageBox.warning.reset_mock()
+        vt.load_result_folder("/nonexistent")
+        _vis_tab_mod.QMessageBox.warning.assert_called_once()
+        self.assertIn(
+            "calculation is currently running",
+            _vis_tab_mod.QMessageBox.warning.call_args[0][2],
+        )
+
+    def test_load_result_folder_allows_aux_only_folder_without_chk(self):
+        import tempfile
+
+        vt = _make_vis_tab()
+        mock_lw = MagicMock()
+        _vis_tab_mod.LoadWorker = MagicMock(return_value=mock_lw)
+        with (
+            tempfile.TemporaryDirectory() as d,
+            patch.object(_vis_tab_mod, "connect_queued"),
+            patch.object(_vis_tab_mod, "guard_quit"),
+        ):
+            with open(os.path.join(d, "tddft_results.json"), "w") as f:
+                f.write("{}")
+            vt.load_result_folder(d)
+        mock_lw.start.assert_called_once()
+
+    def test_on_prop_finished_and_worker_error_guard_closing_and_stop(self):
+        vt = _make_vis_tab()
+        vt.prop_worker = MagicMock(_stop_requested=True)
+        vt.on_prop_finished()
+        vt.log.assert_not_called()
+
+        vt.prop_worker = MagicMock(_stop_requested=False)
+        vt.parent_dialog.closing = True
+        vt.on_prop_finished()
+        vt.log.assert_not_called()
+
+        vt.parent_dialog.on_error.reset_mock()
+        vt._on_worker_error("boom", worker=MagicMock(_stop_requested=False))
+        vt.parent_dialog.on_error.assert_not_called()
+
+        vt.parent_dialog.closing = False
+        vt._on_worker_error("boom", worker=MagicMock(_stop_requested=True))
+        vt.parent_dialog.on_error.assert_not_called()
+
+    def test_close_freq_window_unified_teardown(self):
+        vt = _make_vis_tab()
+        vis = MagicMock()
+        dock = MagicMock()
+        mw = MagicMock()
+        vt.context.get_main_window.return_value = mw
+        vt.freq_vis = vis
+        vt.freq_dock = dock
+        vt.close_freq_window()
+        vis.cleanup.assert_called_once()
+        vis.restore_view.assert_called_once()
+        mw.removeDockWidget.assert_called_once_with(dock)
+        dock.close.assert_called_once()
+        dock.deleteLater.assert_called_once()
+        self.assertIsNone(vt.freq_vis)
+        self.assertIsNone(vt.freq_dock)
+
+    def test_warn_if_moved_forwards_atomic_nums_and_falls_back(self):
+        vt = _make_vis_tab()
+        viz = MagicMock(atom_coords=[[0, 0, 0]], atom_nums=[6])
+        called = {}
+
+        def fake_note(coords, mol, atomic_nums=None):
+            called["atomic_nums"] = atomic_nums
+            return None
+
+        orig = _vis_tab_mod.cube_geometry_note
+        try:
+            _vis_tab_mod.cube_geometry_note = fake_note
+            vt._warn_if_moved(viz)
+            self.assertEqual(called["atomic_nums"], [6])
+        finally:
+            _vis_tab_mod.cube_geometry_note = orig
+
+    def test_update_geometry_forwards_loaded_charge(self):
+        vt = _make_vis_tab()
+        vt._loaded_charge = -1
+        _vis_tab_mod.update_molecule_from_xyz = MagicMock()
+        vt.context.get_main_window.return_value = MagicMock(spec=[])
+        with patch.object(vt, "clear_3d_actors"):
+            vt.update_geometry("xyz-data")
+        _vis_tab_mod.update_molecule_from_xyz.assert_called_once_with(
+            vt.context, "xyz-data", charge=-1
+        )
+
+    def test_thermo_default_units_and_no_edit_triggers(self):
+        vt = _make_vis_tab(
+            thermo_data={
+                "S_tot": 0.0001,
+                "Cv_tot": 0.00005,
+                "Cp_tot": 0.00006,
+                "S_vib": 0.00002,
+            }
+        )
+        table = _FakeTableWidget()
+        with patch.object(_vis_tab_mod, "QTableWidget", return_value=table):
+            vt.show_thermo_data()
+        self.assertEqual(
+            table._edit_triggers, _FakeQAbstractItemView.EditTrigger.NoEditTriggers
+        )
+        units = [table.item(r, 2).text() for r in range(table.rowCount())]
+        self.assertEqual(units, ["J/(mol K)"] * 4)
+
+    def test_esp_disables_on_any_matching_suffix_pair(self):
+        vt = _make_vis_tab()
+        it = _FakeListItem()
+        it.setData(_ItemDataRole.UserRole, "ESP")
+        it.setFlags(_ItemFlag.ItemIsEnabled | _ItemFlag.ItemIsUserCheckable)
+        it.setCheckState(_CheckState.Checked)
+        vt.orb_list.addItem(it)
+
+        # Mismatched pair must NOT disable ESP
+        vt.disable_existing_analysis_items(["/d/esp.cube", "/d/density_1.cube"])
+        self.assertTrue(it.flags() & _ItemFlag.ItemIsEnabled)
+
+        # Matching numbered pair MUST disable ESP
+        vt.disable_existing_analysis_items(["/d/esp_1.cube", "/d/density_1.cube"])
+        self.assertFalse(it.flags() & _ItemFlag.ItemIsEnabled)
+
+    def test_custom_mo_normalization_and_rhf_spin_rejection(self):
+        vt = _make_vis_tab(
+            mo_data={"type": "RHF", "occupations": [2.0, 2.0, 0.0, 0.0]}
+        )
+        _vis_tab_mod.PropertyWorker.orbital_index.return_value = 0
+        _vis_tab_mod.QMessageBox.warning.reset_mock()
+        vt.mo_input.text.return_value = "2b"
+        vt.add_custom_mo()
+        _vis_tab_mod.QMessageBox.warning.assert_called()
+        self.assertEqual(vt.orb_list.count(), 0)
+
+        # Equivalent relative labels normalize and deduplicate
+        vt.mo_input.text.return_value = "HOMO+1"
+        vt.add_custom_mo()
+        self.assertEqual(vt.orb_list.count(), 1)
+        self.assertEqual(vt.orb_list.item(0).data(_ItemDataRole.UserRole), "LUMO")
+        vt.mo_input.text.return_value = "LUMO+0"
+        vt.add_custom_mo()
+        self.assertEqual(vt.orb_list.count(), 1)
+
+        vt.mo_input.text.return_value = "LUMO-1"
+        vt.add_custom_mo()
+        self.assertEqual(vt.orb_list.count(), 2)
+        self.assertEqual(vt.orb_list.item(1).data(_ItemDataRole.UserRole), "HOMO")
+        vt.mo_input.text.return_value = "HOMO-0"
+        vt.add_custom_mo()
+        self.assertEqual(vt.orb_list.count(), 2)
+
+    def test_custom_mo_homo_finder_uses_0_1_threshold_without_break(self):
+        # Non-monotonic fractional occupations: threshold 0.1 without early break
+        vt = _make_vis_tab(
+            mo_data={"type": "RHF", "occupations": [2.0, 0.05, 0.5, 0.0]}
+        )
+        _vis_tab_mod.PropertyWorker.orbital_index.return_value = 2
+        vt.mo_input.text.return_value = "3"
+        vt.add_custom_mo()
+        self.assertEqual(vt.orb_list.item(0).text(), "HOMO (Index 3)")
+
+    def test_task_has_cube_matches_index_and_normalized_label(self):
+        self.assertTrue(
+            VisTab._task_has_cube("HOMO+1", ["003_lumo.cube"])
+        )
+        self.assertTrue(
+            VisTab._task_has_cube("LUMO-1", ["002_homo.cube"])
+        )
+        self.assertTrue(
+            VisTab._task_has_cube(
+                "LUMO",
+                ["003_mo_3.cube"],
+                mo_data={"type": "RHF", "occupations": [2.0, 2.0, 0.0, 0.0]},
+            )
+        )
+        self.assertTrue(VisTab._task_has_cube("#4_B", ["005b_lumo.cube"]))
+
+    def test_on_file_clicked_retries_when_loaded_file_none_and_clears_before_redraw(
+        self,
+    ):
+        vt = _make_vis_tab()
+        item = MagicMock()
+        item.toolTip.return_value = "/d/bad.cube"
+        vt._selected_path = "/d/bad.cube"
+        vt.loaded_file = None
+        with patch.object(vt, "on_file_selected") as mock_sel:
+            vt._on_file_clicked(item)
+        mock_sel.assert_called_once_with(item)
+
+        vt.loaded_file = "/d/good.cube"
+        vt._selected_path = "/d/good.cube"
+        item.toolTip.return_value = "/d/good.cube"
+        order = []
+        with (
+            patch.object(vt, "_visualization_shown", return_value=False),
+            patch.object(
+                vt, "clear_3d_actors", side_effect=lambda: order.append("clear")
+            ),
+            patch.object(
+                vt, "_redraw_surface", side_effect=lambda: order.append("redraw")
+            ),
+        ):
+            vt._on_file_clicked(item)
+        self.assertEqual(order, ["clear", "redraw"])
 
 
 if __name__ == "__main__":

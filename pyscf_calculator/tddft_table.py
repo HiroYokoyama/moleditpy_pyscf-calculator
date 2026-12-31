@@ -3,6 +3,7 @@ import math
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QDialog,
     QFileDialog,
     QHBoxLayout,
@@ -72,6 +73,7 @@ class TddftTable(QDialog):
 
         # Table
         self.table = QTableWidget()
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setColumnCount(6)
         self.table.setHorizontalHeaderLabels(
             [
@@ -116,7 +118,7 @@ class TddftTable(QDialog):
             state_item = QTableWidgetItem(state_txt)
             state_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
-            ev_val = row.get("excitation_energy_ev", 0.0)
+            ev_val = row.get("excitation_energy_ev")
             ev_item = QTableWidgetItem(_number_text(ev_val, 4))
             ev_item.setTextAlignment(
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
@@ -128,13 +130,13 @@ class TddftTable(QDialog):
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
             )
 
-            osc_val = row.get("oscillator_strength", 0.0)
+            osc_val = row.get("oscillator_strength")
             osc_item = QTableWidgetItem(_number_text(osc_val, 4))
             osc_item.setTextAlignment(
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
             )
 
-            tot_val = row.get("energy_total", 0.0)
+            tot_val = row.get("energy_total")
             tot_item = QTableWidgetItem(_number_text(tot_val, 6))
             tot_item.setTextAlignment(
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
@@ -164,7 +166,7 @@ class TddftTable(QDialog):
                 "CSV Files (*.csv);;All Files (*)",
             )
             if path:
-                with open(path, "w", newline="") as f:
+                with open(path, "w", newline="", encoding="utf-8") as f:
                     writer = csv.DictWriter(
                         f,
                         fieldnames=[

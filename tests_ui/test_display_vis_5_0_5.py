@@ -655,11 +655,13 @@ def test_typed_orbital_must_exist(dialog, plugin, monkeypatch, scf_type):
     tab.mo_data = {"energies": occ, "occupations": occ, "type": scf_type}
     tab.orb_list.clear()
     refused = ["0", "5", "0a", "5b", "HOMO-3", "LUMO+4", "HOMO+3"]
+    if scf_type == "RHF":
+        refused += ["4b", "1a"]
     for text in refused:
         tab.mo_input.setText(text)
         tab.add_custom_mo()
     assert len(asked) == len(refused) and tab.orb_list.count() == 0
-    good = ["1", "4", "4b", "1a", "HOMO-1", "LUMO"]
+    good = ["1", "4", "HOMO-1", "LUMO"] if scf_type == "RHF" else ["1", "4", "4b", "1a", "HOMO-1", "LUMO"]
     for text in good:
         tab.mo_input.setText(text)
         tab.add_custom_mo()

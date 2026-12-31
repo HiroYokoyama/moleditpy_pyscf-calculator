@@ -264,6 +264,23 @@ class FreqVisualizer(QWidget):
         btn_row.addWidget(self.btn_spectrum)
         layout.addLayout(btn_row)
 
+        # Frequency Scaling (applies to table and IR spectrum even when 3D animation is disabled)
+        freq_scale_layout = QHBoxLayout()
+        freq_scale_layout.addWidget(QLabel("Freq Scale:"))
+        self.spin_freq_scale = QDoubleSpinBox()
+        self.spin_freq_scale.setToolTip(
+            "Display only: scales the listed frequencies and the IR spectrum. "
+            "The thermodynamic properties always use the unscaled frequencies."
+        )
+        self.spin_freq_scale.setRange(0.5, 2.0)
+        self.spin_freq_scale.setValue(1.0)
+        self.spin_freq_scale.setSingleStep(0.001)
+        self.spin_freq_scale.setDecimals(4)
+        self.spin_freq_scale.valueChanged.connect(self.update_list_and_spectrum)
+        freq_scale_layout.addWidget(self.spin_freq_scale)
+        freq_scale_layout.addStretch()
+        layout.addLayout(freq_scale_layout)
+
         # Controls
         ctrl_group = QGroupBox("Animation Controls")
         c_layout = QVBoxLayout(ctrl_group)
@@ -282,23 +299,6 @@ class FreqVisualizer(QWidget):
         self.spin_scale.valueChanged.connect(self.on_scale_changed)
         vec_layout.addWidget(self.spin_scale)
         c_layout.addLayout(vec_layout)
-
-        # Frequency Scaling
-        freq_scale_layout = QHBoxLayout()
-        freq_scale_layout.addWidget(QLabel("Freq Scale:"))
-        self.spin_freq_scale = QDoubleSpinBox()
-        self.spin_freq_scale.setToolTip(
-            "Display only: scales the listed frequencies and the IR spectrum. "
-            "The thermodynamic properties always use the unscaled frequencies."
-        )
-        self.spin_freq_scale.setRange(0.5, 2.0)
-        self.spin_freq_scale.setValue(1.0)
-        self.spin_freq_scale.setSingleStep(0.001)
-        self.spin_freq_scale.setDecimals(4)
-        self.spin_freq_scale.valueChanged.connect(self.update_list_and_spectrum)
-        freq_scale_layout.addWidget(self.spin_freq_scale)
-        freq_scale_layout.addStretch()
-        c_layout.addLayout(freq_scale_layout)
 
         # Animation
         anim_layout = QHBoxLayout()
@@ -384,7 +384,6 @@ class FreqVisualizer(QWidget):
 
         if not self.is_playing:
             self.reset_geometry()
-            self.update_vectors()
 
     def select_none(self):
         self.list_freq.clearSelection()
@@ -481,7 +480,13 @@ class FreqVisualizer(QWidget):
 
     def _atoms_moved(self):
         """True once after the user moved atoms of the document's molecule."""
-        coords = self.mol.GetConformer().GetPositions()
+        try:
+            coords = np.asarray(self.mol.GetConformer().GetPositions(), dtype=float)
+        except (AttributeError, RuntimeError, ValueError, TypeError):
+            return True
+        if coords.shape != np.asarray(self._editor_coords).shape:
+            self._editor_coords = coords
+            return True
         if np.allclose(coords, self._editor_coords, atol=1e-6):
             return False
         self._editor_coords = coords
@@ -657,61 +662,93 @@ class FreqVisualizer(QWidget):
         if idx < 0:
             return
 
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Export GIF Settings")
-        form = QFormLayout(dialog)
-
-        spin_fps = QSpinBox()
-        spin_fps.setRange(1, GIF_MAX_FPS)
-        spin_fps.setValue(self.spin_fps.value())
-
-        # Check standard transparency preference
-        chk_transparent = QCheckBox()
-        chk_transparent.setChecked(True)
-
-        chk_hq = QCheckBox()
-        chk_hq.setChecked(True)
-
-        form.addRow("FPS:", spin_fps)
-        form.addRow("Transparent Background:", chk_transparent)
-        form.addRow("High Quality (Adaptive):", chk_hq)
-
-        btns = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        btns.accepted.connect(dialog.accept)
-        btns.rejected.connect(dialog.reject)
-        form.addRow(btns)
-
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            if was_playing:
-                self.toggle_play()
-            return
-
-        target_fps = spin_fps.value()
-        use_transparent = chk_transparent.isChecked()
-        use_hq = chk_hq.isChecked()
-
-        file_path, _ = QFileDialog.getSaveFileName(
-            self, "Save GIF", "", "GIF Files (*.gif)"
-        )
-        if not file_path:
-            if was_playing:
-                self.toggle_play()
-            return
-
-        if not file_path.lower().endswith(".gif"):
-            file_path += ".gif"
-
-        # Generate Frames
-        images = []
-        mode = self.modes[idx]
-
+        was_visible = bool(self.isVisible()) if hasattr(self, "isVisible") else False
         self._gif_saving = True
         self._gif_stopped = False
+        restore_after_render = False
         try:
+            dialog = QDialog(self)
+            dialog.setWindowTitle("Export GIF Settings")
+            form = QFormLayout(dialog)
+
+            spin_fps = QSpinBox()
+            spin_fps.setRange(1, GIF_MAX_FPS)
+            spin_fps.setValue(self.spin_fps.value())
+
+            # Check standard transparency preference
+            chk_transparent = QCheckBox()
+            chk_transparent.setChecked(True)
+
+            chk_hq = QCheckBox()
+            chk_hq.setChecked(True)
+
+            form.addRow("FPS:", spin_fps)
+            form.addRow("Transparent Background:", chk_transparent)
+            form.addRow("High Quality (Adaptive):", chk_hq)
+
+            btns = QDialogButtonBox(
+                QDialogButtonBox.StandardButton.Ok
+                | QDialogButtonBox.StandardButton.Cancel
+            )
+            btns.accepted.connect(dialog.accept)
+            btns.rejected.connect(dialog.reject)
+            form.addRow(btns)
+
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                if (
+                    was_playing
+                    and not self._gif_stopped
+                    and (not was_visible or self.isVisible())
+                    and not self._document_changed()
+                ):
+                    self.toggle_play()
+                return
+
+            if (
+                self._gif_stopped
+                or (was_visible and not self.isVisible())
+                or self._document_changed()
+            ):
+                return
+
+            target_fps = spin_fps.value()
+            use_transparent = chk_transparent.isChecked()
+            use_hq = chk_hq.isChecked()
+
+            file_path, _ = QFileDialog.getSaveFileName(
+                self, "Save GIF", "", "GIF Files (*.gif)"
+            )
+            if not file_path:
+                if (
+                    was_playing
+                    and not self._gif_stopped
+                    and (not was_visible or self.isVisible())
+                    and not self._document_changed()
+                ):
+                    self.toggle_play()
+                return
+
+            if (
+                self._gif_stopped
+                or (was_visible and not self.isVisible())
+                or self._document_changed()
+            ):
+                return
+
+            if not file_path.lower().endswith(".gif"):
+                file_path += ".gif"
+
+            # Generate Frames
+            images = []
+            mode = self.modes[idx]
+            restore_after_render = True
+
             self.reset_geometry()
-            if self._gif_stopped:
+            if (
+                self._gif_stopped
+                or (was_visible and not self.isVisible())
+                or self._document_changed()
+            ):
                 return
             # 20 frames cycle
             for i in range(20):
@@ -723,7 +760,11 @@ class FreqVisualizer(QWidget):
                 # Vectorized displacement
                 self._draw_frame(self.rest_coords + mode * factor)
                 QApplication.processEvents()
-                if self._gif_stopped or self._document_changed():
+                if (
+                    self._gif_stopped
+                    or (was_visible and not self.isVisible())
+                    or self._document_changed()
+                ):
                     return  # closed meanwhile
                 time.sleep(0.05)  # Allow render to catch up
 
@@ -744,6 +785,7 @@ class FreqVisualizer(QWidget):
                 for img in images:
                     if use_hq:
                         if use_transparent:
+                            img = img.convert("RGBA")
                             alpha = img.split()[3]
                             img_rgb = img.convert("RGB")
                             img_p = img_rgb.convert(
@@ -785,7 +827,12 @@ class FreqVisualizer(QWidget):
 
         finally:
             self._gif_saving = False
-            if not self._gif_stopped:
+            if (
+                restore_after_render
+                and not self._gif_stopped
+                and (not was_visible or self.isVisible())
+                and not self._document_changed()
+            ):
                 self.reset_geometry()
                 if was_playing:
                     self.toggle_play()
@@ -806,7 +853,9 @@ class FreqVisualizer(QWidget):
                 and self.mw.view_3d_manager.plotter
                 and self.vector_actor
             ):
-                self.mw.view_3d_manager.plotter.remove_actor(self.vector_actor)
+                self.mw.view_3d_manager.plotter.remove_actor(
+                    self.vector_actor, render=False
+                )
                 self.vector_actor = None
                 # Do NOT render during cleanup. It causes Segfaults (0x100).
                 # self.mw.view_3d_manager.plotter.render()
@@ -984,7 +1033,7 @@ class SpectrumWidget(QWidget):
         maximum and the tallest stick in range, so neither leaves the plot."""
         max_y = float(np.max(self.curve_y)) if len(self.curve_y) > 0 else 0.0
         for f, i in zip(self.freqs, self.intensities):
-            if 0 <= f <= self.max_wn and np.isfinite(i):
+            if np.isfinite(f) and np.isfinite(i) and 0 < f <= self.max_wn:
                 max_y = max(max_y, float(i))
         if not np.isfinite(max_y) or max_y <= 0:
             max_y = 1.0
@@ -1072,7 +1121,7 @@ class SpectrumWidget(QWidget):
         # Draw Sticks (Peaks)
         painter.setPen(QPen(QColor("red"), 1))
         for f, i in zip(self.freqs, self.intensities):
-            if f < 0 or f > max_f:
+            if not (np.isfinite(f) and np.isfinite(i)) or f <= 0 or f > max_f:
                 continue
 
             x_px = ml + (max_f - f) / f_range * plot_w

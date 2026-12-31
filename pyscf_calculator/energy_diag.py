@@ -90,7 +90,7 @@ class EnergyDiagramDialog(QDialog):
         layout.addWidget(self.status_label)
 
         self.data = mo_data
-        self.is_uhf = self.data["type"] == "UHF"
+        self.is_uhf = self.data.get("type") in ("UHF", "UKS")
         # ROHF/ROKS: one set of spatial orbitals, but the single-column
         # energies are Roothaan's canonicalisation, not ionisation-like
         # orbital energies (the SOMO sits between alpha and beta values).
@@ -142,7 +142,14 @@ class EnergyDiagramDialog(QDialog):
         if self.is_uhf:
             self.resize(560, 600)  # two columns need the room
 
-        all_e = self.energies_a + self.energies_b
+        def _is_finite_num(v):
+            return (
+                isinstance(v, (int, float))
+                and not isinstance(v, bool)
+                and math.isfinite(v)
+            )
+
+        all_e = [e for e in (self.energies_a + self.energies_b) if _is_finite_num(e)]
 
         if not all_e:
             self.full_min = -1.0
@@ -153,15 +160,31 @@ class EnergyDiagramDialog(QDialog):
             self.full_max = max(all_e)
 
             # Find HOMO/LUMO for default center
-            occupied = [e for i, e in enumerate(self.energies_a) if self.occ_a[i] > 0]
-            virtual = [e for i, e in enumerate(self.energies_a) if self.occ_a[i] == 0]
+            occupied = [
+                e
+                for i, e in enumerate(self.energies_a)
+                if _is_finite_num(e) and i < len(self.occ_a) and self.occ_a[i] > 0.1
+            ]
+            virtual = [
+                e
+                for i, e in enumerate(self.energies_a)
+                if _is_finite_num(e) and i < len(self.occ_a) and self.occ_a[i] <= 0.1
+            ]
 
             if self.is_uhf:
                 occupied += [
-                    e for i, e in enumerate(self.energies_b) if self.occ_b[i] > 0
+                    e
+                    for i, e in enumerate(self.energies_b)
+                    if _is_finite_num(e)
+                    and i < len(self.occ_b)
+                    and self.occ_b[i] > 0.1
                 ]
                 virtual += [
-                    e for i, e in enumerate(self.energies_b) if self.occ_b[i] == 0
+                    e
+                    for i, e in enumerate(self.energies_b)
+                    if _is_finite_num(e)
+                    and i < len(self.occ_b)
+                    and self.occ_b[i] <= 0.1
                 ]
 
             h_e = max(occupied) if occupied else self.full_min
@@ -186,8 +209,8 @@ class EnergyDiagramDialog(QDialog):
         self.current_max = gap_center + target_span / 2.0
 
     def _roks_alpha_beta(self):
-        """True for ROKS data with usable alpha/beta orbital energies."""
-        if self.data.get("type") != "ROKS":
+        """True for ROHF/ROKS data with usable alpha/beta orbital energies."""
+        if self.data.get("type") not in ("ROKS", "ROHF"):
             return False
         ab = self.data.get("energies_ab")
         occ = self.data.get("occupations")
@@ -213,7 +236,7 @@ class EnergyDiagramDialog(QDialog):
         # Pixels to Energy Scale estimate
         h = self.height()
         margin_top = 40
-        margin_bottom = 40
+        margin_bottom = 80
         draw_h = h - margin_top - margin_bottom
 
         range_e = self.current_max - self.current_min
@@ -266,27 +289,28 @@ class EnergyDiagramDialog(QDialog):
             self.current_max = self.full_max + 0.05 * (self.full_max - self.full_min)
         self.update()
 
+    def _hit_test(self, point):
+        """Return (index, label, spin_suffix) of the hit zone containing *point*
+        whose vertical center is closest to *point*, or None."""
+        hit_zones = getattr(self, "hit_zones", None)
+        if not hit_zones:
+            return None
+        y_pos = point.y()
+        best_hit = None
+        min_dist = float("inf")
+        for rect, index, label, spin_suffix in hit_zones:
+            if rect.contains(point):
+                dist = abs(y_pos - rect.center().y())
+                if dist < min_dist:
+                    min_dist = dist
+                    best_hit = (index, label, spin_suffix)
+        return best_hit
+
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             # Hit Testing with "Closest to Mouse" logic
-            pos = event.position()
-            point = pos.toPoint()
-            y_click = point.y()
-
-            best_hit = None
-            min_dist = 1000.0
-
-            if getattr(self, "hit_zones", None) is not None:
-                for rect, index, label, spin_suffix in self.hit_zones:
-                    # Check X-bounds first (strict)
-                    if point.x() >= rect.left() and point.x() <= rect.right():
-                        # Check Y-vicinity (e.g. +/- 10 pixels to allow slack)
-                        center_y = rect.center().y()
-                        dist = abs(y_click - center_y)
-
-                        if rect.contains(point) and dist < min_dist:
-                            min_dist = dist
-                            best_hit = (index, label, spin_suffix)
+            point = event.position().toPoint()
+            best_hit = self._hit_test(point)
 
             if best_hit:
                 # best_hit is (index, label, spin_suffix)
@@ -364,42 +388,33 @@ class EnergyDiagramDialog(QDialog):
             ):
                 self.status_label.setText(f"Generating {label}...")
                 # by index: the one unambiguous way to name the orbital
-                self.parent().generate_specific_orbital(index, label, spin_suffix)
+                started = self.parent().generate_specific_orbital(
+                    index, label, spin_suffix
+                )
+                if started is False:
+                    self.status_label.setText("Ready")
 
     def mouseMoveEvent(self, event):
         # Check if hovering over a clickable orbital level (when not dragging)
         if not (getattr(self, "dragging", None) is not None and self.dragging):
-            pos = event.position()
-            point = pos.toPoint()
+            point = event.position().toPoint()
+            hit = self._hit_test(point)
 
-            hovering_over_orbital = False
-            if getattr(self, "hit_zones", None) is not None:
-                hit_found = False
-                for rect, index, label, spin_suffix in self.hit_zones:
-                    if rect.contains(point):
-                        hovering_over_orbital = True
-                        hit_found = True
+            if hit is not None:
+                index, label, spin_suffix = hit
+                # Show Tooltip with Index (1-based)
+                idx_1b = index + 1
+                tip_text = f"Index: {idx_1b}"
+                if label:
+                    tip_text += f"\n{label}"
+                if spin_suffix:
+                    tip_text += f" ({spin_suffix.replace('_', '')})"
 
-                        # Show Tooltip with Index (1-based)
-                        idx_1b = index + 1
-                        tip_text = f"Index: {idx_1b}"
-                        if label:
-                            tip_text += f"\n{label}"
-                        if spin_suffix:
-                            tip_text += f" ({spin_suffix.replace('_', '')})"
-
-                        QToolTip.showText(
-                            event.globalPosition().toPoint(), tip_text, self
-                        )
-                        break
-
-                if not hit_found:
-                    QToolTip.hideText()
-
-            # Update cursor based on hover state
-            if hovering_over_orbital:
+                QToolTip.showText(event.globalPosition().toPoint(), tip_text, self)
                 self.setCursor(Qt.CursorShape.PointingHandCursor)
             else:
+                if getattr(self, "hit_zones", None) is not None:
+                    QToolTip.hideText()
                 self.setCursor(Qt.CursorShape.ArrowCursor)
 
         # Handle drag-to-zoom functionality
@@ -420,7 +435,7 @@ class EnergyDiagramDialog(QDialog):
 
             span = self.current_max - self.current_min
             center = (self.current_min + self.current_max) / 2
-            new_span = span * factor
+            new_span = max(1e-6, min(1e6, span * factor))
 
             self.current_min = center - new_span / 2
             self.current_max = center + new_span / 2
@@ -501,6 +516,8 @@ class EnergyDiagramDialog(QDialog):
 
         min_e = self.current_min
         max_e = self.current_max
+        if not (math.isfinite(min_e) and math.isfinite(max_e)):
+            min_e, max_e = -1.0, 1.0
         range_e = max_e - min_e
         if abs(range_e) < 1e-9:
             range_e = 1.0
@@ -549,16 +566,22 @@ class EnergyDiagramDialog(QDialog):
         # with enough decimals that neighbouring ticks never print alike.
         decimals = self._tick_decimals(step)
         ticks = []
-        k_first = math.ceil(min_disp / step - 1e-9)
-        k_last = math.floor(max_disp / step + 1e-3)
-        for k in range(k_first, min(k_last, k_first + 200) + 1):
-            tick_disp = k * step
-            y = val_to_y(tick_disp / factor)
-            if margin_top <= y <= (h - margin_bottom):
-                label = f"{tick_disp:.{decimals}f}"
-                if label.startswith("-") and float(label) == 0.0:
-                    label = label[1:]  # "-0.00"
-                ticks.append((y, label))
+        if (
+            math.isfinite(min_disp)
+            and math.isfinite(max_disp)
+            and math.isfinite(step)
+            and step > 0
+        ):
+            k_first = math.ceil(min_disp / step - 1e-9)
+            k_last = math.floor(max_disp / step + 1e-3)
+            for k in range(k_first, min(k_last, k_first + 200) + 1):
+                tick_disp = k * step
+                y = val_to_y(tick_disp / factor)
+                if margin_top <= y <= (h - margin_bottom):
+                    label = f"{tick_disp:.{decimals}f}"
+                    if label.startswith("-") and float(label) == 0.0:
+                        label = label[1:]  # "-0.00"
+                    ticks.append((y, label))
 
         fm_axis = painter.fontMetrics()
         tick_w = max((fm_axis.horizontalAdvance(t) for _, t in ticks), default=0)
@@ -647,7 +670,12 @@ class EnergyDiagramDialog(QDialog):
             (within _DEGENERATE_TOL Ha) collected into one group, each
             group ordered by orbital index (drawn left to right)."""
             visible = sorted(
-                (e, i) for i, e in enumerate(energies) if min_e <= e <= max_e
+                (e, i)
+                for i, e in enumerate(energies)
+                if isinstance(e, (int, float))
+                and not isinstance(e, bool)
+                and math.isfinite(e)
+                and min_e <= e <= max_e
             )
             groups = []
             for e, i in visible:
@@ -680,7 +708,7 @@ class EnergyDiagramDialog(QDialog):
             label_occ = self.occ_a if self.roks_split else occs
             homo_idx = -1
             for i, o in enumerate(label_occ):
-                if o > 0:
+                if o > 0.1:
                     homo_idx = i
 
             groups = column_groups(energies)
@@ -726,7 +754,7 @@ class EnergyDiagramDialog(QDialog):
 
             col_homo = -1
             for i, o in enumerate(occs):
-                if o > 0:
+                if o > 0.1:
                     col_homo = i
 
             # Colors and Labels
@@ -761,7 +789,7 @@ class EnergyDiagramDialog(QDialog):
                 row_h = 14  # stacked group labels (10 pt)
                 for pos, (_e, i_orig) in enumerate(g):
                     occ_val = occs[i_orig] if i_orig < len(occs) else 0.0
-                    is_occ = occ_val > 0
+                    is_occ = occ_val > 0.1
                     x1 = gx0 + pos * (level_w + gap)
                     x2 = x1 + level_w
 

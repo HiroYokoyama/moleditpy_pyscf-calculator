@@ -332,3 +332,13 @@ def test_cleanup_while_playing_resets_button(plugin, context, app):
     vis.cleanup()
     assert not vis.is_playing
     assert vis.btn_play.text() == "Play"
+
+
+def test_freq_scale_remains_enabled_when_animation_disabled(plugin, context, app):
+    # Atom order mismatch disables 3D animation controls, but Freq Scale stays enabled
+    vis = _vis(plugin, context, _mol(order=(1, 0, 2)))
+    assert not vis.can_animate
+    assert not vis.ctrl_group.isEnabled()
+    assert vis.spin_freq_scale.isEnabled()
+    vis.spin_freq_scale.setValue(0.95)
+    assert vis.list_freq.topLevelItem(0).text(1) == f"{H2O['freqs'][0] * 0.95:.2f}"

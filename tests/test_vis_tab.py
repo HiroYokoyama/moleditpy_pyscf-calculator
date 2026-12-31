@@ -79,6 +79,7 @@ def _install_stubs():
     qt_widgets.QWidget = _QWidget
 
     for name in [
+        "QAbstractItemView",
         "QVBoxLayout",
         "QHBoxLayout",
         "QLabel",
