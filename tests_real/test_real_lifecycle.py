@@ -100,7 +100,13 @@ def test_folder_records_optimization_convergence(
         functools.partial(geometric_solver.kernel, maxsteps=maxsteps),
     )
     res = run_job(STRETCHED_H2O, job_type="Geometry Optimization")
-    expected = {"status": "completed", "opt_converged": converged}
+    # 5.1.8 records scf_converged alongside opt_converged so unconverged final
+    # SCFs are not reloaded as clean completions.
+    expected = {
+        "status": "completed",
+        "scf_converged": True,
+        "opt_converged": converged,
+    }
     assert res.results["opt_converged"] is converged
     assert _status(res.results["out_dir"]) == expected
     assert load_result(res.results["chkfile"]).results["job_status"] == expected
@@ -111,7 +117,10 @@ def test_failed_job_and_plain_job_status(run_job, tmp_path):
     assert res.errors
     assert _status(tmp_path / "job_1") == {"status": "failed"}
     res = run_job(XYZ_H2)
-    assert _status(res.results["out_dir"]) == {"status": "completed"}
+    assert _status(res.results["out_dir"]) == {
+        "status": "completed",
+        "scf_converged": True,
+    }
 
 
 def test_stop_during_a_scan_is_recorded(tmp_path):
@@ -144,7 +153,11 @@ def test_scan_with_missing_points_is_recorded(run_job, monkeypatch):
     params = {"type": "Dist", "atoms": [0, 1], "start": 0.6, "end": 1.0, "steps": 3}
     res = run_job(XYZ_H2, job_type="Rigid Surface Scan", scan_params=params)
     assert len(res.results["scan_results"]) == 1
-    assert _status(res.results["out_dir"]) == {"status": "incomplete"}
+    # 5.1.8 records all_converged (whether every recorded point converged).
+    assert _status(res.results["out_dir"]) == {
+        "status": "incomplete",
+        "all_converged": True,
+    }
 
 
 def test_has_atoms_of_xyz():
