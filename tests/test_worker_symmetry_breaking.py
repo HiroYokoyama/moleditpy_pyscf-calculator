@@ -144,6 +144,89 @@ class TestBrokenSymmetryGuess(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._worker()._broken_symmetry_guess(mf, empty_first_atom)
 
+    def test_fallback_prefers_non_center_atom_when_coords_available(self):
+        """When MO mixing is unavailable (mock mf) and atom 0 sits at the
+        symmetry center (like O3), draining a non-center atom breaks symmetry
+        instead of preserving the mirror plane."""
+        mf, block = _make_mf(nao=6)
+
+        class _OzoneLikeMol:
+            def aoslice_by_atom(self):
+                return np.array([(0, 0, 0, 2), (0, 0, 2, 4), (0, 0, 4, 6)])
+
+            def atom_coords(self):
+                return np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]])
+
+        dm = self._worker()._broken_symmetry_guess(mf, _OzoneLikeMol())
+        # Atom 0 (center) is NOT zeroed; one of the terminal atoms (1 or 2) is.
+        np.testing.assert_array_equal(dm[1][0:2, 0:2], block[0:2, 0:2])
+        zeroed_atom1 = np.allclose(dm[1][2:4, 2:4], 0.0)
+        zeroed_atom2 = np.allclose(dm[1][4:6, 4:6], 0.0)
+        self.assertTrue(zeroed_atom1 ^ zeroed_atom2)
+
+    def test_homo_lumo_mixing_breaks_symmetry_on_symmetric_o3_like_system(self):
+        """With real numeric AO/MO matrices, _broken_symmetry_guess performs
+        45-degree opposite HOMO-LUMO rotations for alpha (+) and beta (-).
+        Even when atom 0 sits on the symmetry plane (O3-like 3-orbital model),
+        the mixed density breaks left-right symmetry and preserves Sz = 0."""
+        # 3-site symmetric chain: site 0 = center, sites 1 & 2 = terminal atoms.
+        # Symmetric Hückel-like orbitals:
+        #   phi_0 = (1/sqrt(2), 1/2, 1/2)       (bonding, doubly occupied)
+        #   phi_1 = (0, 1/sqrt(2), -1/sqrt(2))  (HOMO, antisymmetric under 1<->2)
+        #   phi_2 = (1/sqrt(2), -1/2, -1/2)     (LUMO, symmetric under 1<->2)
+        # Mixing (HOMO +- LUMO)/sqrt(2) localizes alpha on site 1 and beta on site 2!
+        s1e = np.eye(3)
+        c_sym = np.array(
+            [
+                [1.0 / np.sqrt(2), 0.0, 1.0 / np.sqrt(2)],
+                [0.5, 1.0 / np.sqrt(2), -0.5],
+                [0.5, -1.0 / np.sqrt(2), -0.5],
+            ]
+        )
+        occ = np.array([[1.0, 1.0, 0.0], [1.0, 1.0, 0.0]])
+        dm_sym = np.array(
+            [c_sym[:, :2] @ c_sym[:, :2].T, c_sym[:, :2] @ c_sym[:, :2].T]
+        )
+
+        class _RealLikeMF:
+            def get_init_guess(self, key="minao"):
+                return dm_sym.copy()
+
+            def get_ovlp(self):
+                return s1e
+
+            def get_fock(self, dm=None):
+                e = np.diag([-1.0, 0.0, 1.0])
+                f = c_sym @ e @ c_sym.T
+                return np.array([f, f])
+
+            def eig(self, fock, s):
+                return np.array([[-1.0, 0.0, 1.0], [-1.0, 0.0, 1.0]]), np.array(
+                    [c_sym.copy(), c_sym.copy()]
+                )
+
+            def get_occ(self, mo_energy, mo_coeff):
+                return occ.copy()
+
+            def make_rdm1(self, mo_coeff, mo_occ):
+                ca, cb = mo_coeff
+                oa, ob = mo_occ
+                return np.array(
+                    [(ca * oa) @ ca.T, (cb * ob) @ cb.T]
+                )
+
+        dm = self._worker()._broken_symmetry_guess(_RealLikeMF(), _FakeMol())
+        self.assertEqual(dm.shape, (2, 3, 3))
+        # Alpha and beta electron counts are preserved (Sz = 0, Na = Nb = 2)
+        self.assertAlmostEqual(float(np.trace(dm[0] @ s1e)), 2.0, places=12)
+        self.assertAlmostEqual(float(np.trace(dm[1] @ s1e)), 2.0, places=12)
+        # Spin density on terminal atoms 1 and 2 is nonzero and opposite!
+        spin_diag = np.diag(dm[0] - dm[1])
+        self.assertGreater(abs(spin_diag[1]), 0.5)
+        self.assertAlmostEqual(spin_diag[1], -spin_diag[2], places=12)
+        # Atom 0 (center) stays spin-neutral
+        self.assertAlmostEqual(spin_diag[0], 0.0, places=12)
+
 
 class TestSymmetryBreakingWiring(unittest.TestCase):
     """Guard the two defects at the call site, which needs a full SCF run to

@@ -369,5 +369,17 @@ class TestStreamToSignalIsatty(unittest.TestCase):
         self.assertFalse(s.isatty())
 
 
+class TestFlushCStdio(unittest.TestCase):
+    def test_win32_flushes_both_ucrtbase_and_msvcrt(self):
+        fake_cdll = MagicMock()
+        with (
+            patch.object(_mod.sys, "platform", "win32"),
+            patch.object(_mod.ctypes, "cdll", fake_cdll),
+        ):
+            _mod._flush_c_stdio()
+        fake_cdll.ucrtbase.fflush.assert_called_once_with(None)
+        fake_cdll.msvcrt.fflush.assert_called_once_with(None)
+
+
 if __name__ == "__main__":
     unittest.main()

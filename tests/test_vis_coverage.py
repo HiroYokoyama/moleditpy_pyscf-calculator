@@ -475,8 +475,10 @@ class TestCubeVisualizerUpdateIso(_TempDirMixin, unittest.TestCase):
         cv, plotter = self._loaded_cv()
         cv.actors = {"p": MagicMock(), "n": MagicMock()}
         cv.clear_actors()
-        plotter.remove_actor.assert_any_call("pyscf_iso_p")
-        plotter.remove_actor.assert_any_call("pyscf_iso_n")
+        # Updated to assert render=False: clear_actors must not trigger a VTK
+        # render while dialogs are closing.
+        plotter.remove_actor.assert_any_call("pyscf_iso_p", render=False)
+        plotter.remove_actor.assert_any_call("pyscf_iso_n", render=False)
         self.assertEqual(cv.actors, {})
 
     def test_clear_actors_noop_when_plotter_none(self):
@@ -563,6 +565,36 @@ class TestMappedVisualizerLoadFiles(_TempDirMixin, unittest.TestCase):
         self.assertFalse(ok)
         self.assertIsNone(mv.grid_surf)
 
+    def test_load_files_rejects_mismatched_elements_or_geometry(self):
+        mw = _mw_with_plotter(None)
+        mv = MappedVisualizer(mw)
+        surf = self._path("surf.cube")
+        prop_elem = self._path("prop_elem.cube")
+        prop_geom = self._path("prop_geom.cube")
+        _write_cube(surf, n_atoms=1, atom_lines=["6 0.0 0.0 0.0 0.0\n"])
+        _write_cube(prop_elem, n_atoms=1, atom_lines=["8 0.0 0.0 0.0 0.0\n"])
+        _write_cube(prop_geom, n_atoms=1, atom_lines=["6 0.0 2.0 0.0 0.0\n"])
+
+        self.assertFalse(mv.load_files(surf, prop_elem))
+        self.assertIn("different molecules", mv.last_error)
+        self.assertIsNone(mv.grid_surf)
+
+        self.assertFalse(mv.load_files(surf, prop_geom))
+        self.assertIn("same geometry", mv.last_error)
+        self.assertIsNone(mv.grid_surf)
+
+    def test_atom_nums_populated_on_visualizers(self):
+        surf, prop = self._two_files()
+        cv = CubeVisualizer(_mw_with_plotter(None))
+        self.assertIsNone(cv.atom_nums)
+        self.assertTrue(cv.load_file(surf))
+        np.testing.assert_array_equal(cv.atom_nums, [6])
+
+        mv = MappedVisualizer(_mw_with_plotter(None))
+        self.assertIsNone(mv.atom_nums)
+        self.assertTrue(mv.load_files(surf, prop))
+        np.testing.assert_array_equal(mv.atom_nums, [6])
+
 
 class TestMappedVisualizerGetMappedRange(unittest.TestCase):
     def test_outside_property_grid_is_not_displayed_as_zero(self):
@@ -639,6 +671,8 @@ class TestMappedVisualizerUpdateMesh(unittest.TestCase):
         mv.grid_surf.contour.return_value = empty
         mv.update_mesh(0.01, 0.5)
         plotter.add_mesh.assert_not_called()
+        # Clearing actors with render=False requires render() so the old surface disappears.
+        plotter.render.assert_called_once()
 
     def test_noop_when_sample_returns_none(self):
         plotter = MagicMock()
@@ -697,8 +731,10 @@ class TestMappedVisualizerUpdateMesh(unittest.TestCase):
         actor = MagicMock()
         mv.actor = actor
         mv.clear_actors()
-        plotter.remove_actor.assert_any_call(actor)
-        plotter.remove_actor.assert_any_call("pyscf_mapped")
+        # Updated to assert render=False: clear_actors must not trigger a VTK
+        # render while dialogs are closing.
+        plotter.remove_actor.assert_any_call(actor, render=False)
+        plotter.remove_actor.assert_any_call("pyscf_mapped", render=False)
         self.assertIsNone(mv.actor)
 
     def test_clear_actors_noop_when_plotter_none(self):

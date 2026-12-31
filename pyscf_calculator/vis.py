@@ -18,7 +18,7 @@ def parse_cube_data(filename):
     if os.path.getsize(filename) > 256 * 1024 * 1024:
         raise ValueError("Cube file exceeds the 256 MiB loading limit.")
 
-    with open(filename, "r") as f:
+    with open(filename, "r", encoding="utf-8", errors="replace") as f:
         lines = f.readlines()
 
     if len(lines) < 6:
@@ -35,6 +35,7 @@ def parse_cube_data(filename):
         origin_raw = np.array(
             [float(t.replace("D", "E").replace("d", "e")) for t in tokens[1:4]]
         )
+        n_datasets = int(tokens[4]) if len(tokens) > 4 else 1
 
         def parse_vec(line):
             t = line.split()
@@ -44,12 +45,13 @@ def parse_cube_data(filename):
                 [float(v.replace("D", "E").replace("d", "e")) for v in t[1:4]]
             )
 
-        nx, x_vec_raw = parse_vec(lines[3])
-        ny, y_vec_raw = parse_vec(lines[4])
-        nz, z_vec_raw = parse_vec(lines[5])
+        nx_raw, x_vec_raw = parse_vec(lines[3])
+        ny_raw, y_vec_raw = parse_vec(lines[4])
+        nz_raw, z_vec_raw = parse_vec(lines[5])
 
-        is_angstrom_header = nx < 0 or ny < 0 or nz < 0
-        nx, ny, nz = abs(nx), abs(ny), abs(nz)
+        axis_angstrom = (nx_raw < 0, ny_raw < 0, nz_raw < 0)
+        is_angstrom_header = any(axis_angstrom)
+        nx, ny, nz = abs(nx_raw), abs(ny_raw), abs(nz_raw)
         if not all(
             np.all(np.isfinite(v))
             for v in (origin_raw, x_vec_raw, y_vec_raw, z_vec_raw)
@@ -88,7 +90,6 @@ def parse_cube_data(filename):
     # A negative atom count means the cube holds several data sets. The
     # DSET_IDS block (count + that many ids, possibly wrapped) sits *after*
     # the atom lines -- skipping a line before them consumed the first atom.
-    n_datasets = int(tokens[4]) if len(tokens) > 4 else 1
     identifiers = []
     if n_atoms_raw < 0 and current_line < len(lines):
         try:
@@ -158,6 +159,7 @@ def parse_cube_data(filename):
         "dims": (nx, ny, nz),
         "data_flat": data_values,
         "is_angstrom_header": is_angstrom_header,
+        "axis_angstrom": axis_angstrom,
         # Only the first data set is kept (above); callers report which.
         "n_datasets": n_datasets,
         "dataset_ids": identifiers,
@@ -168,6 +170,14 @@ def atom_coordinates(meta):
     """(N, 3) atom positions of a parsed cube, in Angstrom."""
     coords = np.array([xyz for _z, xyz in meta["atoms"]], dtype=float).reshape(-1, 3)
     return coords if meta["is_angstrom_header"] else coords * 0.529177210903
+
+
+def atom_numbers(meta):
+    """(N,) integer atomic numbers of a parsed cube, or None when empty."""
+    atoms = meta.get("atoms") if meta else None
+    if not atoms:
+        return None
+    return np.array([int(z) for z, _xyz in atoms], dtype=int)
 
 
 def dataset_note(meta, filename=None):
@@ -192,16 +202,20 @@ def build_grid_from_meta(meta):
     y_vec = meta["y_vec"].copy()
     z_vec = meta["z_vec"].copy()
 
-    # Units Handling
+    # Units Handling (each axis sign selects Bohr >0 vs Angstrom <0)
     BOHR_TO_ANGSTROM = 0.529177210903
-    convert_to_ang = True
-    if meta["is_angstrom_header"]:
-        convert_to_ang = False
+    is_ang = bool(meta.get("is_angstrom_header", False))
+    axis_ang = meta.get("axis_angstrom")
+    if axis_ang is None:
+        axis_ang = (is_ang, is_ang, is_ang)
 
-    if convert_to_ang:
+    if not is_ang:
         origin *= BOHR_TO_ANGSTROM
+    if not axis_ang[0]:
         x_vec *= BOHR_TO_ANGSTROM
+    if not axis_ang[1]:
         y_vec *= BOHR_TO_ANGSTROM
+    if not axis_ang[2]:
         z_vec *= BOHR_TO_ANGSTROM
 
     # Grid Points Generation
@@ -261,6 +275,8 @@ class CubeVisualizer(_Visualizer):
     def __init__(self, mw):
         super().__init__(mw)
         self.current_grid = None
+        self.atom_coords = None
+        self.atom_nums = None
         self.actors = {}  # Store actors by key
         self.data_max = 1.0
         # Why the last load failed / what it chose to show, for the UI log.
@@ -269,13 +285,14 @@ class CubeVisualizer(_Visualizer):
         self.dataset_ids = []
 
     def load_file(self, filename):
-        self.current_grid = self.atom_coords = None
+        self.current_grid = self.atom_coords = self.atom_nums = None
         self.last_error = self.load_note = None
         self.dataset_ids = []
         try:
             meta = parse_cube_data(filename)
             self.current_grid = build_grid_from_meta(meta)
             self.atom_coords = atom_coordinates(meta)
+            self.atom_nums = atom_numbers(meta)
         except _CUBE_ERRORS as e:
             logger.warning("Error loading cube: %s", e)
             self.last_error = str(e) or type(e).__name__
@@ -329,7 +346,7 @@ class CubeVisualizer(_Visualizer):
         if plotter is not None:
             for name in ("pyscf_iso_p", "pyscf_iso_n"):
                 try:
-                    plotter.remove_actor(name)
+                    plotter.remove_actor(name, render=False)
                 except _GONE as exc:
                     logger.debug("remove %s skipped: %s", name, exc)
         self.actors.clear()
@@ -342,6 +359,8 @@ class MappedVisualizer(_Visualizer):
         super().__init__(mw)
         self.grid_surf = None
         self.grid_prop = None
+        self.atom_coords = None
+        self.atom_nums = None
         self.actor = None
         self.data_surf_max = 1.0
         self.data_prop_range = (-0.1, 0.1)
@@ -351,7 +370,7 @@ class MappedVisualizer(_Visualizer):
         self.load_note = None
 
     def load_files(self, surf_file, prop_file):
-        self.grid_surf = self.grid_prop = self.atom_coords = None
+        self.grid_surf = self.grid_prop = self.atom_coords = self.atom_nums = None
         self.last_error = self.load_note = None
         try:
             meta_surf = parse_cube_data(surf_file)
@@ -362,6 +381,28 @@ class MappedVisualizer(_Visualizer):
             logger.warning("Error loading mapped cubes: %s", e)
             self.last_error = str(e) or type(e).__name__
             return False
+        atoms_surf = meta_surf.get("atoms") or []
+        atoms_prop = meta_prop.get("atoms") or []
+        if atoms_surf and atoms_prop:
+            z_surf = atom_numbers(meta_surf)
+            z_prop = atom_numbers(meta_prop)
+            c_surf = atom_coordinates(meta_surf)
+            c_prop = atom_coordinates(meta_prop)
+            if len(z_surf) != len(z_prop) or not np.array_equal(z_surf, z_prop):
+                self.last_error = (
+                    "Surface and property cube files contain different molecules "
+                    "(atom counts or elements do not match)."
+                )
+                logger.warning("Mapped cubes mismatch: %s", self.last_error)
+                return False
+            max_diff = float(np.linalg.norm(c_surf - c_prop, axis=1).max())
+            if max_diff > 0.05:
+                self.last_error = (
+                    "Surface and property cube files do not share the same geometry "
+                    f"(atoms differ by up to {max_diff:.2f} \u00c5)."
+                )
+                logger.warning("Mapped cubes mismatch: %s", self.last_error)
+                return False
         notes = [
             n
             for n in (
@@ -373,6 +414,7 @@ class MappedVisualizer(_Visualizer):
         self.load_note = " ".join(notes) or None
         self.grid_surf, self.grid_prop = grid_surf, grid_prop
         self.atom_coords = atom_coordinates(meta_surf)
+        self.atom_nums = atom_numbers(meta_surf)
         flat_s = self.grid_surf.point_data["values"]
         if len(flat_s) > 0:
             self.data_surf_max = float(np.max(np.abs(flat_s)))
@@ -432,6 +474,8 @@ class MappedVisualizer(_Visualizer):
         try:
             mapped = self._sampled_surface(iso_val)
             if mapped is None:
+                plotter.render()
+                self.last_error = None
                 return True
             self.actor = plotter.add_mesh(
                 mapped,
@@ -458,9 +502,9 @@ class MappedVisualizer(_Visualizer):
             return
         try:
             if self.actor:
-                plotter.remove_actor(self.actor)
+                plotter.remove_actor(self.actor, render=False)
                 self.actor = None
-            plotter.remove_actor("pyscf_mapped")
+            plotter.remove_actor("pyscf_mapped", render=False)
         except _GONE as exc:
             logger.debug("mapped actor removal skipped: %s", exc)
         # No render here (see CubeVisualizer.clear_actors).
