@@ -192,6 +192,15 @@ def _install_stubs():
         def __init__(self, *a, **k):
             pass
 
+        def redF(self):
+            return 0.0
+
+        def greenF(self):
+            return 0.0
+
+        def blueF(self):
+            return 0.0
+
     class _FakeQPen:
         def __init__(self, *a, **k):
             pass
